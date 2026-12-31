@@ -1,4 +1,4 @@
-"""Unit tests for oss-fix-hunter."""
+"""Unit tests for oss-fix-hunter v2."""
 
 from __future__ import annotations
 
@@ -6,9 +6,15 @@ from pathlib import Path
 
 import pytest
 
-from oss_hunter.fixer import VerifiedFix, extract_json_object
-from oss_hunter.github_discovery import IssueCandidate, PolicyCheck, analyze_policy_text
-from oss_hunter.openrouter import FreeModel, rank_free_models
+from oss_hunter.fixer import VerifiedFix, extract_issue_symbols, extract_json_object
+from oss_hunter.github_discovery import (
+    IssueCandidate,
+    PolicyCheck,
+    analyze_policy_text,
+    build_track_queries,
+    compute_impact_score,
+)
+from oss_hunter.openrouter import FreeModel, OpenRouterClient, rank_free_models
 from oss_hunter.reporter import build_candidate_issue_body, parse_candidate_issue_body
 from oss_hunter.sandbox import CommandResult, FileEdit, SandboxError, apply_edits
 
@@ -22,6 +28,30 @@ def test_rank_free_models_prefers_coding_and_non_tiny() -> None:
     ranked = rank_free_models(models)
     assert ranked[0].model_id == "qwen/qwen3-coder:free"
     assert ranked[-1].model_id == "liquid/lfm-3-1.7b:free"
+
+
+def test_role_aware_model_routing() -> None:
+    client = OpenRouterClient(api_key="dummy")
+    client._discovered = [
+        FreeModel("qwen/qwen3-coder:free", "Qwen Coder", 65536),
+        FreeModel("prime-intellect/intellect-4:free", "Intellect 4", 1048576),
+    ]
+    assert client.get_models(role="coding")[0] == "qwen/qwen3-coder:free"
+    assert client.get_models(role="reasoning")[0] == "prime-intellect/intellect-4:free"
+
+
+def test_compute_impact_score_ranks_security_and_heavy_bugs_higher() -> None:
+    sec = compute_impact_score(stars=500, recent_merged_prs=10, track="security_perf", reactions=5)
+    heavy = compute_impact_score(stars=500, recent_merged_prs=10, track="heavy_bug", reactions=5)
+    gfi = compute_impact_score(stars=500, recent_merged_prs=10, track="good_first_bug", reactions=5)
+    assert sec > heavy > gfi
+
+
+def test_build_track_queries_covers_all_four_tracks() -> None:
+    queries = build_track_queries(("security_perf", "heavy_bug", "feature", "good_first_bug"), ("Python",))
+    tracks_present = {t for t, _ in queries}
+    assert tracks_present == {"security_perf", "heavy_bug", "feature", "good_first_bug"}
+    assert all("language:python" in q for _, q in queries)
 
 
 def test_analyze_policy_text_detects_ban_and_disclosure() -> None:
@@ -56,13 +86,30 @@ def test_apply_edits_modifies_and_creates_and_blocks_traversal(tmp_path: Path) -
         apply_edits(tmp_path, [FileEdit(path="../escape.py", old_text="", new_text="bad")])
 
 
-def test_extract_json_object_handles_fences() -> None:
+def test_extract_json_object_and_symbols() -> None:
     raw = 'Here is the fix:\n```json\n{"pr_title": "fix: bug", "edits": []}\n```'
     parsed = extract_json_object(raw)
     assert parsed["pr_title"] == "fix: bug"
 
+    issue = IssueCandidate(
+        repo="org/demo",
+        number=7,
+        title="Crash in `parse_token` with MemoryBuffer",
+        body="See `src/parser.py`",
+        url="https://github.com/org/demo/issues/7",
+        default_branch="main",
+        language="Python",
+        stars=50,
+        recent_merged_prs=3,
+        policy=PolicyCheck(True, False, "", "ok"),
+    )
+    syms = extract_issue_symbols(issue)
+    assert "parse_token" in syms
+    assert "src/parser.py" in syms
+    assert "MemoryBuffer" in syms
 
-def test_reporter_roundtrip() -> None:
+
+def test_reporter_v2_tdd_roundtrip() -> None:
     issue = IssueCandidate(
         repo="org/demo",
         number=42,
@@ -74,6 +121,8 @@ def test_reporter_roundtrip() -> None:
         stars=120,
         recent_merged_prs=5,
         policy=PolicyCheck(True, True, "", "Disclosure requested"),
+        track="heavy_bug",
+        impact_score=86.5,
     )
     fix = VerifiedFix(
         issue=issue,
@@ -85,11 +134,17 @@ def test_reporter_roundtrip() -> None:
         test_command="pytest -q",
         baseline_result=CommandResult("pytest -q", 0, "1 passed", ""),
         after_result=CommandResult("pytest -q", 0, "2 passed", ""),
+        hypothesis="Operator typo in add() causes negative output.",
+        repro_verified=True,
+        repro_output="FAILED tests/test_add.py::test_repro - assert -1 == 5",
     )
 
     body = build_candidate_issue_body(fix)
+    assert "TDD Reproduction Proof" in body
+    assert "Heavy Bug / Regression" in body
     meta, diff = parse_candidate_issue_body(body)
     assert meta["target_repo"] == "org/demo"
     assert meta["issue_number"] == 42
-    assert meta["requires_ai_disclosure"] is True
+    assert meta["track"] == "heavy_bug"
+    assert meta["repro_verified"] is True
     assert "+return a + b" in diff

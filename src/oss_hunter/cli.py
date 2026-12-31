@@ -36,19 +36,23 @@ def cmd_hunt(cfg: HunterConfig, dry_run: bool = False) -> int:
 
     candidates = gh.discover_candidates(
         languages=cfg.languages,
-        labels=cfg.labels,
+        tracks=cfg.tracks,
         min_stars=cfg.min_stars,
         active_pr_days=cfg.active_pr_days,
         max_scan=cfg.max_issues_to_scan,
+        max_per_repo=cfg.max_per_repo,
         already_tracked=tracked,
     )
-    print(f"[hunt] Found {len(candidates)} eligible active issues.")
+    print(f"[hunt] Found {len(candidates)} eligible active issues (sorted by impact).", flush=True)
 
     verified_count = 0
     for issue in candidates:
         if verified_count >= cfg.max_candidates_per_run:
             break
-        print(f"[hunt] Attempting {issue.repo}#{issue.number}: {issue.title}")
+        print(
+            f"[hunt] Attempting [{issue.track} | score={issue.impact_score}] {issue.repo}#{issue.number}: {issue.title}",
+            flush=True,
+        )
         try:
             fix = attempt_fix(
                 issue=issue,

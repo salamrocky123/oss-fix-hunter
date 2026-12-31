@@ -216,3 +216,19 @@ class RepoSandbox:
         assert self.repo_dir is not None
         res = _run(["git", "ls-files"], cwd=self.repo_dir, timeout=30)
         return [line.strip() for line in res.stdout.splitlines() if line.strip()][:limit]
+
+    def grep_repo(self, query: str, limit: int = 30) -> list[str]:
+        """Search tracked text files using fixed-string git grep."""
+        assert self.repo_dir is not None
+        cleaned = query.strip()
+        if not cleaned or len(cleaned) < 2:
+            return []
+        res = _run(
+            ["git", "grep", "-n", "-I", "-F", "--max-count=5", cleaned],
+            cwd=self.repo_dir,
+            timeout=15,
+        )
+        if res.returncode not in (0, 1):
+            return []
+        lines = [line.strip()[:220] for line in res.stdout.splitlines() if line.strip()]
+        return lines[:limit]

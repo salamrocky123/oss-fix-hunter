@@ -1,4 +1,4 @@
-"""Format and publish verified candidate fixes as GitHub Issues in the tracker repo."""
+"""Format and publish verified v2 candidate fixes as GitHub Issues in the tracker repo."""
 
 from __future__ import annotations
 
@@ -7,11 +7,18 @@ import re
 from typing import Any
 
 from .fixer import VerifiedFix
-from .github_discovery import GitHubClient
+from .github_discovery import TRACK_DISPLAY, GitHubClient
 
 META_START = "<!-- oss-hunter-meta"
 META_END = "oss-hunter-meta -->"
 DIFF_FENCE_RE = re.compile(r"```diff\n(.*?)\n```", re.S)
+
+TRACK_LABEL = {
+    "security_perf": "track:security-perf",
+    "heavy_bug": "track:heavy-bug",
+    "feature": "track:feature",
+    "good_first_bug": "track:good-first-bug",
+}
 
 
 def build_candidate_issue_body(fix: VerifiedFix) -> str:
@@ -24,11 +31,38 @@ def build_candidate_issue_body(fix: VerifiedFix) -> str:
         "pr_title": fix.pr_title,
         "requires_ai_disclosure": fix.issue.policy.requires_ai_disclosure,
         "model_used": fix.model_used,
+        "track": fix.issue.track,
+        "impact_score": fix.issue.impact_score,
+        "repro_verified": fix.repro_verified,
     }
+    track_name = TRACK_DISPLAY.get(fix.issue.track, fix.issue.track)
     disclosure_note = (
         "**AI Disclosure Required:** Yes — this repo's guidelines ask for AI disclosure, so the cloud submitter will include it in the PR body."
         if fix.issue.policy.requires_ai_disclosure
         else "**AI Disclosure Required:** Not explicitly required in `CONTRIBUTING.md`."
+    )
+
+    tdd_line = (
+        "- **TDD Reproduction Proof:** Confirmed (`Baseline: PASS` -> `New Repro Test: FAIL` -> `After Fix: PASS`)"
+        if fix.repro_verified
+        else "- **TDD Reproduction Proof:** Verified via full test suite pass after change."
+    )
+
+    repro_details = ""
+    if fix.repro_verified and fix.repro_output:
+        repro_details = f"""
+<details>
+<summary>Pre-Fix Failing Reproduction Test Output</summary>
+
+```text
+{fix.repro_output[-2000:]}
+```
+
+</details>
+"""
+
+    hypothesis_section = (
+        f"\n### Investigation Hypothesis\n{fix.hypothesis}\n" if fix.hypothesis else ""
     )
 
     after_tail = fix.after_result.combined_output[-2500:] or "(no output)"
@@ -37,16 +71,17 @@ def build_candidate_issue_body(fix: VerifiedFix) -> str:
 {json.dumps(meta, indent=2)}
 {META_END}
 
-## Verified Open-Source Fix Candidate
+## Verified Open-Source Candidate ({track_name} | Impact Score: {fix.issue.impact_score})
 
 - **Target Repo:** `{fix.issue.repo}` ({fix.issue.stars} stars, {fix.issue.recent_merged_prs} PRs merged recently, `{fix.issue.language}`)
 - **Target Issue:** {fix.issue.url}
+- **Track:** `{track_name}`
 - **Proposed PR Title:** `{fix.pr_title}`
 - **Model Used (OpenRouter Free):** `{fix.model_used}`
 - **Policy Check:** {fix.issue.policy.reason}
 - {disclosure_note}
-
-### Root Cause
+{hypothesis_section}
+### Root Cause / Requirement
 {fix.root_cause or "(see diff below)"}
 
 ### Fix Summary
@@ -55,8 +90,9 @@ def build_candidate_issue_body(fix: VerifiedFix) -> str:
 ### Verification Evidence
 - **Test Command:** `{fix.test_command}`
 - **Baseline Tests:** Passed (exit code `{fix.baseline_result.returncode}`)
+{tdd_line}
 - **Post-Fix Tests:** Passed (exit code `{fix.after_result.returncode}`)
-
+{repro_details}
 <details>
 <summary>Post-Fix Test Output</summary>
 
@@ -100,15 +136,20 @@ def parse_candidate_issue_body(body: str) -> tuple[dict[str, Any], str]:
 
 def publish_candidate_issue(gh: GitHubClient, tracker_repo: str, fix: VerifiedFix) -> str:
     """Create a tracking issue in tracker_repo and return its HTML URL."""
-    title = f"[Candidate] {fix.issue.repo}#{fix.issue.number}: {fix.pr_title}"[:240]
+    tag = "TDD" if fix.repro_verified else "Verified"
+    title = f"[{tag}] {fix.issue.repo}#{fix.issue.number}: {fix.pr_title}"[:240]
     body = build_candidate_issue_body(fix)
+    labels = ["candidate-fix"]
+    track_lbl = TRACK_LABEL.get(fix.issue.track)
+    if track_lbl:
+        labels.append(track_lbl)
     created = gh.request_json(
         f"/repos/{tracker_repo}/issues",
         method="POST",
         payload={
             "title": title,
             "body": body,
-            "labels": ["candidate-fix"],
+            "labels": labels,
         },
     )
     return str(created.get("html_url") or "")
