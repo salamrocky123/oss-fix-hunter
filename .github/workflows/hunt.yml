@@ -51,5 +51,6 @@ jobs:
           HUNTER_MAX_CANDIDATES: ${{ github.event.inputs.max_candidates || '2' }}
           HUNTER_LANGUAGES: ${{ github.event.inputs.languages || 'Python,JavaScript,TypeScript,Go,Rust' }}
           PYTHONPATH: src
+          PYTHONUNBUFFERED: "1"
         run: |
           python3 -m oss_hunter.cli hunt

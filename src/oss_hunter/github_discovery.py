@@ -194,7 +194,7 @@ class GitHubClient:
         self,
         languages: tuple[str, ...],
         labels: tuple[str, ...],
-        min_stars: int = 10,
+        min_stars: int = 5,
         active_pr_days: int = 30,
         max_scan: int = 20,
         already_tracked: set[str] | None = None,
@@ -206,24 +206,35 @@ class GitHubClient:
         repo_cache: dict[str, dict[str, Any]] = {}
         policy_cache: dict[str, PolicyCheck] = {}
         merged_cache: dict[str, int] = {}
+        stats = {"scanned": 0, "low_stars": 0, "inactive": 0, "has_pr": 0, "policy_skip": 0, "errors": 0}
 
-        for label in labels:
-            q_raw = f'is:issue is:open no:assignee label:bug label:"{label}"'
+        search_langs = languages or ("Python", "JavaScript", "TypeScript", "Go", "Rust")
+        queries: list[str] = []
+        for lang in search_langs:
+            for label in labels:
+                queries.append(f'is:issue is:open no:assignee label:bug label:"{label}" language:{lang.lower()}')
+
+        for q_raw in queries:
+            if len(candidates) >= max_scan:
+                break
             q = urllib.parse.quote(q_raw)
             try:
                 data = self.request_json(
-                    f"/search/issues?q={q}&sort=updated&order=desc&per_page={min(max_scan, 30)}"
+                    f"/search/issues?q={q}&sort=updated&order=desc&per_page=15"
                 )
-            except Exception:
+            except Exception as exc:
+                stats["errors"] += 1
+                print(f"[discover] Search query failed ({q_raw}): {exc}", flush=True)
                 continue
 
             for item in data.get("items", []):
                 if len(candidates) >= max_scan:
-                    return candidates
+                    break
                 url = str(item.get("html_url") or "")
                 if not url or url in seen_urls or url in tracked:
                     continue
                 seen_urls.add(url)
+                stats["scanned"] += 1
 
                 repo_url = str(item.get("repository_url") or "")
                 if "/repos/" not in repo_url:
@@ -242,6 +253,7 @@ class GitHubClient:
 
                 stars = int(meta.get("stargazers_count") or 0)
                 if stars < min_stars:
+                    stats["low_stars"] += 1
                     continue
 
                 lang = str(meta.get("language") or "")
@@ -252,16 +264,19 @@ class GitHubClient:
                     merged_cache[repo] = self.count_recent_merged_prs(repo, days=active_pr_days)
                 recent_merged = merged_cache[repo]
                 if recent_merged < 1:
+                    stats["inactive"] += 1
                     continue
 
                 issue_number = int(item.get("number") or 0)
                 if self.has_open_linked_pr(repo, issue_number):
+                    stats["has_pr"] += 1
                     continue
 
                 if repo not in policy_cache:
                     policy_cache[repo] = self.check_repo_policy(repo)
                 policy = policy_cache[repo]
                 if not policy.allows_ai_assisted:
+                    stats["policy_skip"] += 1
                     continue
 
                 candidates.append(
@@ -279,4 +294,5 @@ class GitHubClient:
                     )
                 )
 
+        print(f"[discover] Stats: {stats} -> eligible={len(candidates)}", flush=True)
         return candidates
