@@ -2,8 +2,8 @@ name: Cloud OSS Fix Hunter
 
 on:
   schedule:
-    # Runs every 2 hours in GitHub Actions cloud (12 runs/day x 2 verified fixes = up to 24/day)
-    - cron: "0 */2 * * *"
+    # Runs every 30 minutes day & night in GitHub Actions cloud (concurrency prevents overlap)
+    - cron: "*/30 * * * *"
   workflow_dispatch:
     inputs:
       max_candidates:
