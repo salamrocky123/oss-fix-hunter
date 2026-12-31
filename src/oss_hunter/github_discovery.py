@@ -1,11 +1,13 @@
-"""GitHub issue discovery and repository contribution-policy checks."""
+"""GitHub multi-track high-impact issue discovery, scoring, and policy checks."""
 
 from __future__ import annotations
 
 import base64
 import datetime as dt
 import json
+import math
 import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -26,6 +28,20 @@ AI_DISCLOSURE_PATTERNS = (
     re.compile(r"\bdisclose\b.{0,40}\b(ai|llm|copilot|chatgpt|claude)\b", re.I),
     re.compile(r"\b(ai|llm)\b.{0,40}\b(disclos|mention|declar|state)\b", re.I),
 )
+
+TRACK_BONUS = {
+    "security_perf": 40,
+    "heavy_bug": 30,
+    "feature": 20,
+    "good_first_bug": 10,
+}
+
+TRACK_DISPLAY = {
+    "security_perf": "Security / Performance",
+    "heavy_bug": "Heavy Bug / Regression",
+    "feature": "Requested Feature",
+    "good_first_bug": "Good First Bug",
+}
 
 
 @dataclass(frozen=True)
@@ -48,6 +64,42 @@ class IssueCandidate:
     stars: int
     recent_merged_prs: int
     policy: PolicyCheck
+    track: str = "good_first_bug"
+    impact_score: float = 0.0
+    reactions: int = 0
+
+
+def compute_impact_score(stars: int, recent_merged_prs: int, track: str, reactions: int = 0) -> float:
+    """Rank issues by real-world impact: repo reach, maintainer velocity, severity track, community demand."""
+    star_score = math.log10(max(stars, 1) + 1) * 20.0
+    velocity_score = min(recent_merged_prs, 15) * 3.0
+    track_score = float(TRACK_BONUS.get(track, 10))
+    reaction_score = min(reactions, 20) * 1.5
+    return round(star_score + velocity_score + track_score + reaction_score, 1)
+
+
+def build_track_queries(tracks: tuple[str, ...], languages: tuple[str, ...]) -> list[tuple[str, str]]:
+    """Return list of (track_name, github_search_query) pairs across tracks and languages."""
+    langs = languages or ("Python", "JavaScript", "TypeScript", "Go", "Rust")
+    queries: list[tuple[str, str]] = []
+
+    for track in tracks:
+        for lang in langs:
+            l_tok = f"language:{lang.lower()}"
+            if track == "security_perf":
+                queries.append((track, f'is:issue is:open no:assignee label:security {l_tok}'))
+                queries.append((track, f'is:issue is:open no:assignee label:performance {l_tok}'))
+            elif track == "heavy_bug":
+                queries.append((track, f'is:issue is:open no:assignee label:bug label:confirmed {l_tok}'))
+                queries.append((track, f'is:issue is:open no:assignee label:bug label:regression {l_tok}'))
+                queries.append((track, f'is:issue is:open no:assignee label:bug {l_tok}'))
+            elif track == "feature":
+                queries.append((track, f'is:issue is:open no:assignee label:enhancement label:"help wanted" {l_tok}'))
+            elif track == "good_first_bug":
+                queries.append((track, f'is:issue is:open no:assignee label:bug label:"good first issue" {l_tok}'))
+                queries.append((track, f'is:issue is:open no:assignee label:bug label:"help wanted" {l_tok}'))
+
+    return queries
 
 
 def analyze_policy_text(text: str) -> PolicyCheck:
@@ -101,7 +153,7 @@ class GitHubClient:
         headers = {
             "Accept": "application/vnd.github+json",
             "X-GitHub-Api-Version": "2022-11-28",
-            "User-Agent": "oss-fix-hunter/0.1",
+            "User-Agent": "oss-fix-hunter/0.2",
         }
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
@@ -193,34 +245,41 @@ class GitHubClient:
     def discover_candidates(
         self,
         languages: tuple[str, ...],
-        labels: tuple[str, ...],
-        min_stars: int = 5,
+        tracks: tuple[str, ...] = ("security_perf", "heavy_bug", "feature", "good_first_bug"),
+        min_stars: int = 10,
         active_pr_days: int = 30,
-        max_scan: int = 20,
+        max_scan: int = 24,
+        max_per_repo: int = 1,
         already_tracked: set[str] | None = None,
     ) -> list[IssueCandidate]:
-        """Search GitHub for open, unassigned bug issues on actively reviewed repos."""
+        """Search GitHub across high-impact tracks with repo diversity and impact scoring."""
         tracked = already_tracked or set()
         candidates: list[IssueCandidate] = []
         seen_urls: set[str] = set()
+        repo_counts: dict[str, int] = {}
         repo_cache: dict[str, dict[str, Any]] = {}
         policy_cache: dict[str, PolicyCheck] = {}
         merged_cache: dict[str, int] = {}
-        stats = {"scanned": 0, "low_stars": 0, "inactive": 0, "has_pr": 0, "policy_skip": 0, "errors": 0}
+        stats = {
+            "scanned": 0,
+            "low_stars": 0,
+            "inactive": 0,
+            "has_pr": 0,
+            "policy_skip": 0,
+            "repo_cap": 0,
+            "errors": 0,
+        }
 
-        search_langs = languages or ("Python", "JavaScript", "TypeScript", "Go", "Rust")
-        queries: list[str] = []
-        for lang in search_langs:
-            for label in labels:
-                queries.append(f'is:issue is:open no:assignee label:bug label:"{label}" language:{lang.lower()}')
-
-        for q_raw in queries:
+        queries = build_track_queries(tracks, languages)
+        for q_idx, (track, q_raw) in enumerate(queries):
             if len(candidates) >= max_scan:
                 break
+            if q_idx > 0:
+                time.sleep(1.5)
             q = urllib.parse.quote(q_raw)
             try:
                 data = self.request_json(
-                    f"/search/issues?q={q}&sort=updated&order=desc&per_page=15"
+                    f"/search/issues?q={q}&sort=updated&order=desc&per_page=10"
                 )
             except Exception as exc:
                 stats["errors"] += 1
@@ -241,7 +300,10 @@ class GitHubClient:
                     continue
                 repo = repo_url.split("/repos/", 1)[1]
 
-                # Fetch repo metadata once per repo.
+                if repo_counts.get(repo, 0) >= max_per_repo:
+                    stats["repo_cap"] += 1
+                    continue
+
                 if repo not in repo_cache:
                     try:
                         repo_cache[repo] = self.request_json(f"/repos/{repo}")
@@ -279,6 +341,10 @@ class GitHubClient:
                     stats["policy_skip"] += 1
                     continue
 
+                reactions = int((item.get("reactions") or {}).get("total_count") or 0)
+                score = compute_impact_score(stars, recent_merged, track, reactions)
+                repo_counts[repo] = repo_counts.get(repo, 0) + 1
+
                 candidates.append(
                     IssueCandidate(
                         repo=repo,
@@ -291,8 +357,12 @@ class GitHubClient:
                         stars=stars,
                         recent_merged_prs=recent_merged,
                         policy=policy,
+                        track=track,
+                        impact_score=score,
+                        reactions=reactions,
                     )
                 )
 
+        candidates.sort(key=lambda c: c.impact_score, reverse=True)
         print(f"[discover] Stats: {stats} -> eligible={len(candidates)}", flush=True)
         return candidates

@@ -14,6 +14,10 @@ on:
         description: "Comma-separated languages (e.g. Python,JavaScript,TypeScript,Go,Rust)"
         required: false
         default: "Python,JavaScript,TypeScript,Go,Rust"
+      tracks:
+        description: "Comma-separated tracks (security_perf,heavy_bug,feature,good_first_bug)"
+        required: false
+        default: "security_perf,heavy_bug,feature,good_first_bug"
 
 permissions:
   contents: read
@@ -36,20 +40,26 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Ensure candidate-fix label exists
+      - name: Ensure hunter labels exist
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh label create "candidate-fix" --color "0E8A16" --description "Verified open-source fix ready for review" --force
           gh label create "approved" --color "1D76DB" --description "Human-approved: trigger cloud PR submission" --force
+          gh label create "track:security-perf" --color "B60205" --description "High-impact security or performance issue" --force
+          gh label create "track:heavy-bug" --color "D93F0B" --description "Confirmed heavy bug or regression" --force
+          gh label create "track:feature" --color "5319E7" --description "Requested help-wanted feature" --force
+          gh label create "track:good-first-bug" --color "0075CA" --description "Good first bug issue" --force
 
-      - name: Run Cloud OSS Fix Hunter
+      - name: Run Cloud OSS Fix Hunter v2
         env:
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           HUNTER_TRACKER_REPO: ${{ github.repository }}
           HUNTER_MAX_CANDIDATES: ${{ github.event.inputs.max_candidates || '2' }}
           HUNTER_LANGUAGES: ${{ github.event.inputs.languages || 'Python,JavaScript,TypeScript,Go,Rust' }}
+          HUNTER_TRACKS: ${{ github.event.inputs.tracks || 'security_perf,heavy_bug,feature,good_first_bug' }}
+          HUNTER_MAX_PER_REPO: "1"
           PYTHONPATH: src
           PYTHONUNBUFFERED: "1"
         run: |

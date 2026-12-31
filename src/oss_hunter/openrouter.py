@@ -1,4 +1,4 @@
-"""OpenRouter free-model discovery and chat completion client with fallback."""
+"""OpenRouter free-model discovery and chat completion client with role-aware fallback."""
 
 from __future__ import annotations
 
@@ -7,10 +7,35 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
-from typing import Any
 
 OPENROUTER_MODELS_URL = "https://openrouter.ai/api/v1/models"
 OPENROUTER_CHAT_URL = "https://openrouter.ai/api/v1/chat/completions"
+
+CODING_KEYWORDS = (
+    "coder",
+    "deepseek",
+    "qwen",
+    "glm",
+    "intellect",
+    "nemotron",
+    "gemma",
+    "llama",
+    "mistral",
+)
+
+REASONING_KEYWORDS = (
+    "intellect",
+    "deepseek",
+    "glm",
+    "nemotron",
+    "qwen",
+    "reasoning",
+    "gemma",
+    "llama",
+    "mistral",
+)
+
+EXCLUDED_MODEL_TOKENS = ("lyria", "whisper", "tts", "flux", "dall-e", "image", "audio", "embed")
 
 
 @dataclass(frozen=True)
@@ -24,36 +49,14 @@ class OpenRouterError(RuntimeError):
     """Raised when all free OpenRouter models fail for a request."""
 
 
-def _is_zero_cost(pricing: dict[str, Any] | None) -> bool:
-    if not pricing:
-        return False
-    try:
-        prompt = float(pricing.get("prompt", "1"))
-        completion = float(pricing.get("completion", "1"))
-        return prompt == 0.0 and completion == 0.0
-    except (TypeError, ValueError):
-        return False
-
-
 def rank_free_models(
     models: list[FreeModel],
-    preferred_keywords: tuple[str, ...] = (
-        "coder",
-        "deepseek",
-        "qwen",
-        "glm",
-        "intellect",
-        "nemotron",
-        "gemma",
-        "llama",
-        "mistral",
-    ),
+    preferred_keywords: tuple[str, ...] = CODING_KEYWORDS,
 ) -> list[FreeModel]:
     """Rank free models preferring strong coding/reasoning models and larger context."""
 
     def score(m: FreeModel) -> tuple[int, int, int]:
         low = m.model_id.lower()
-        # Avoid tiny 1b-3b models when larger ones exist.
         tiny_penalty = 0 if any(tok in low for tok in ("1.7b", "1b", "2b", "3b", "nano")) else 1
         kw_rank = 0
         for idx, kw in enumerate(preferred_keywords):
@@ -69,22 +72,21 @@ def fetch_free_models(
     timeout: int = 30,
     preferred_keywords: tuple[str, ...] | None = None,
 ) -> list[FreeModel]:
-    """Fetch currently available zero-cost (:free) models from OpenRouter."""
+    """Fetch currently available zero-cost (:free) chat models from OpenRouter."""
     req = urllib.request.Request(
         OPENROUTER_MODELS_URL,
-        headers={"Accept": "application/json", "User-Agent": "oss-fix-hunter/0.1"},
+        headers={"Accept": "application/json", "User-Agent": "oss-fix-hunter/0.2"},
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         payload = json.loads(resp.read().decode("utf-8"))
 
-    excluded_tokens = ("lyria", "whisper", "tts", "flux", "dall-e", "image", "audio", "embed")
     models: list[FreeModel] = []
     for item in payload.get("data", []):
         model_id = str(item.get("id", "")).strip()
         low = model_id.lower()
         if not model_id or model_id.startswith("~"):
             continue
-        if any(tok in low for tok in excluded_tokens):
+        if any(tok in low for tok in EXCLUDED_MODEL_TOKENS):
             continue
         if model_id.endswith(":free"):
             ctx = int(item.get("context_length") or 0)
@@ -102,7 +104,7 @@ def fetch_free_models(
 
 
 class OpenRouterClient:
-    """Chat completion client that rotates across OpenRouter free models on failures."""
+    """Chat completion client that rotates across OpenRouter free models by role."""
 
     def __init__(
         self,
@@ -114,15 +116,19 @@ class OpenRouterClient:
         self.api_key = api_key
         self.timeout = timeout
         self.app_title = app_title
-        self._models: list[str] | None = models
+        self._explicit_models: list[str] | None = models
+        self._discovered: list[FreeModel] | None = None
 
-    def get_models(self) -> list[str]:
-        if self._models is None:
-            discovered = fetch_free_models(timeout=min(self.timeout, 30))
-            self._models = [m.model_id for m in discovered]
-            if "openrouter/free" not in self._models:
-                self._models.append("openrouter/free")
-        return list(self._models)
+    def get_models(self, role: str = "coding") -> list[str]:
+        if self._explicit_models is not None:
+            return list(self._explicit_models)
+        if self._discovered is None:
+            self._discovered = fetch_free_models(timeout=min(self.timeout, 30))
+        keywords = REASONING_KEYWORDS if role == "reasoning" else CODING_KEYWORDS
+        ranked = [m.model_id for m in rank_free_models(self._discovered, keywords)]
+        if "openrouter/free" not in ranked:
+            ranked.append("openrouter/free")
+        return ranked
 
     def chat(
         self,
@@ -130,12 +136,13 @@ class OpenRouterClient:
         temperature: float = 0.1,
         max_tokens: int = 4096,
         max_models_to_try: int = 6,
+        role: str = "coding",
     ) -> tuple[str, str]:
         """Return (assistant_content, model_id_used). Retries across free models on error."""
         if not self.api_key:
             raise OpenRouterError("OPENROUTER_API_KEY is not set.")
 
-        models = self.get_models()[:max_models_to_try]
+        models = self.get_models(role=role)[:max_models_to_try]
         if not models:
             raise OpenRouterError("No free models available on OpenRouter.")
 
@@ -157,7 +164,7 @@ class OpenRouterClient:
                     "Authorization": f"Bearer {self.api_key}",
                     "Content-Type": "application/json",
                     "X-Title": self.app_title,
-                    "User-Agent": "oss-fix-hunter/0.1",
+                    "User-Agent": "oss-fix-hunter/0.2",
                 },
             )
             try:

@@ -1,4 +1,4 @@
-"""OpenRouter-powered bug fixer with test-verified repair loop."""
+"""v2 OpenRouter-powered 2-stage Investigate -> Reproduce-First TDD -> Fix solver."""
 
 from __future__ import annotations
 
@@ -11,20 +11,46 @@ from .github_discovery import IssueCandidate
 from .openrouter import OpenRouterClient
 from .sandbox import CommandResult, FileEdit, RepoSandbox, SandboxError, apply_edits
 
-SYSTEM_PROMPT = """You are a senior open-source software engineer fixing a real bug in a repository.
+INVESTIGATE_PROMPT = """You are a senior open-source engineer investigating an issue before writing code.
+Given the issue, repository file list, and initial grep matches, identify the exact files to read and your technical hypothesis.
+Output ONLY a valid JSON object (no markdown fences, no commentary):
+{
+  "files_to_read": ["relative/path/1", "relative/path/2"],
+  "search_queries": ["symbol_or_error_snippet"],
+  "hypothesis": "concise technical root-cause or feature-design hypothesis"
+}
+Limit files_to_read to at most 8 existing files from the repository list.
+"""
+
+REPRO_TEST_PROMPT = """You are a senior open-source engineer following strict Reproduce-First TDD.
+Write ONLY a focused unit test (by adding a test case to an existing test file or creating a new test file) that reproduces the reported bug BEFORE any production code is changed.
+Do NOT modify production/source code yet — ONLY tests.
+Output ONLY a valid JSON object (no markdown fences, no commentary):
+{
+  "edits": [
+    {
+      "path": "relative/path/to/test_file",
+      "old_text": "exact unique snippet from existing test file (or empty string ONLY for a brand new test file)",
+      "new_text": "replacement or new file content"
+    }
+  ]
+}
+"""
+
+FIX_PROMPT = """You are a senior open-source software engineer solving a real issue in a repository.
 Rules:
-1. Make the smallest, cleanest, most idiomatic fix that directly addresses the issue.
-2. Add or update a focused unit test that reproduces the bug and proves the fix works.
+1. Make the smallest, cleanest, most idiomatic change that directly resolves the issue (bug fix, security/perf improvement, or requested feature).
+2. Ensure focused unit tests cover the fix/feature and pass cleanly.
 3. Never touch unrelated files, formatting, or dependencies.
 4. Output ONLY a valid JSON object (no markdown fences, no commentary) with this exact schema:
 {
-  "root_cause": "1-2 sentence explanation of the bug",
-  "fix_summary": "1-2 sentence explanation of the fix and regression test",
-  "pr_title": "concise PR title (e.g. fix: handle empty input in parser)",
+  "root_cause": "1-2 sentence explanation of the bug or feature requirement",
+  "fix_summary": "1-2 sentence explanation of the change and test coverage",
+  "pr_title": "concise conventional PR title (e.g. fix: handle null token in parser or feat: support --json flag)",
   "edits": [
     {
       "path": "relative/path/to/file",
-      "old_text": "exact unique snippet from the existing file (or empty string ONLY when creating a brand new test file)",
+      "old_text": "exact unique snippet from the existing file (or empty string ONLY when creating a brand new file)",
       "new_text": "replacement text"
     }
   ]
@@ -43,6 +69,9 @@ class VerifiedFix:
     test_command: str
     baseline_result: CommandResult
     after_result: CommandResult
+    hypothesis: str = ""
+    repro_verified: bool = False
+    repro_output: str = ""
 
 
 def extract_json_object(raw: str) -> dict:
@@ -58,8 +87,55 @@ def extract_json_object(raw: str) -> dict:
     return json.loads(text[start : end + 1])
 
 
+def extract_issue_symbols(issue: IssueCandidate) -> list[str]:
+    """Extract likely code identifiers, backticked symbols, or file names from an issue."""
+    text = f"{issue.title}\n{issue.body}"
+    backticked = re.findall(r"`([A-Za-z_][A-Za-z0-9_./:-]{2,50})`", text)
+    camel_or_snake = re.findall(r"\b([a-z]+_[a-z0-9_]{2,}|[A-Z][a-z]+[A-Z][A-Za-z0-9]+)\b", text)
+    seen: list[str] = []
+    for tok in backticked + camel_or_snake:
+        t = tok.strip()
+        if t and t not in seen:
+            seen.append(t)
+        if len(seen) >= 8:
+            break
+    return seen
+
+
+def read_selected_files(repo_dir: Path, paths: list[str], max_chars: int = 28000) -> str:
+    """Read requested repository files safely up to max_chars."""
+    root = repo_dir.resolve()
+    blocks: list[str] = []
+    used = 0
+    seen: set[str] = set()
+
+    for rel in paths:
+        norm = rel.strip().lstrip("/")
+        if not norm or norm in seen or ".." in Path(norm).parts:
+            continue
+        seen.add(norm)
+        p = (root / norm).resolve()
+        try:
+            p.relative_to(root)
+        except ValueError:
+            continue
+        if not p.is_file():
+            continue
+        try:
+            content = p.read_text(encoding="utf-8", errors="replace")
+        except Exception:
+            continue
+        snippet = content[:7000]
+        block = f"=== FILE: {norm} ===\n{snippet}\n"
+        if used + len(block) > max_chars:
+            break
+        blocks.append(block)
+        used += len(block)
+    return "\n".join(blocks)
+
+
 def select_relevant_files(repo_dir: Path, all_files: list[str], issue: IssueCandidate, max_chars: int = 24000) -> str:
-    """Pick the most relevant source/test files based on issue text tokens."""
+    """Fallback heuristic file selector when Stage 1 doesn't specify files."""
     issue_text = f"{issue.title}\n{issue.body}".lower()
     tokens = {
         tok
@@ -84,29 +160,121 @@ def select_relevant_files(repo_dir: Path, all_files: list[str], issue: IssueCand
     scored.sort(key=lambda x: (-x[0], len(x[1])))
     selected = [rel for _, rel in scored[:10]]
     if not selected:
-        selected = [
-            f
-            for f in all_files
-            if f.endswith((".py", ".js", ".ts", ".go", ".rs"))
-        ][:8]
+        selected = [f for f in all_files if f.endswith((".py", ".js", ".ts", ".go", ".rs"))][:8]
 
-    blocks: list[str] = []
-    used = 0
-    for rel in selected:
-        p = repo_dir / rel
-        if not p.is_file():
-            continue
-        try:
-            content = p.read_text(encoding="utf-8", errors="replace")
-        except Exception:
-            continue
-        snippet = content[:6000]
-        block = f"=== FILE: {rel} ===\n{snippet}\n"
-        if used + len(block) > max_chars:
-            break
-        blocks.append(block)
-        used += len(block)
-    return "\n".join(blocks)
+    return read_selected_files(repo_dir, selected, max_chars=max_chars)
+
+
+def _investigate_issue(
+    sb: RepoSandbox,
+    all_files: list[str],
+    issue: IssueCandidate,
+    or_client: OpenRouterClient,
+) -> tuple[str, str]:
+    """Stage 1: Ask a reasoning free model which files/symbols to inspect. Returns (context_text, hypothesis)."""
+    assert sb.repo_dir is not None
+    symbols = extract_issue_symbols(issue)
+    grep_hits: list[str] = []
+    for sym in symbols[:5]:
+        hits = sb.grep_repo(sym, limit=8)
+        if hits:
+            grep_hits.append(f"# grep {sym}\n" + "\n".join(hits))
+
+    prompt = (
+        f"Repository: {issue.repo} (language: {issue.language}, track: {issue.track})\n"
+        f"Issue #{issue.number}: {issue.title}\n\n"
+        f"Issue Description:\n{issue.body[:3500]}\n\n"
+        f"Repository files (up to 160):\n" + "\n".join(all_files[:160]) + "\n\n"
+        f"Initial grep matches:\n" + ("\n\n".join(grep_hits) if grep_hits else "(none)")
+    )
+
+    try:
+        raw, _model = or_client.chat(
+            [
+                {"role": "system", "content": INVESTIGATE_PROMPT},
+                {"role": "user", "content": prompt},
+            ],
+            max_tokens=1024,
+            role="reasoning",
+        )
+        plan = extract_json_object(raw)
+        files_to_read = [str(f) for f in (plan.get("files_to_read") or [])][:8]
+        extra_queries = [str(q) for q in (plan.get("search_queries") or [])][:4]
+        hypothesis = str(plan.get("hypothesis") or "").strip()
+
+        extra_hits: list[str] = []
+        for q in extra_queries:
+            hits = sb.grep_repo(q, limit=10)
+            for h in hits:
+                # Also pull the matched filename into files_to_read if not already there.
+                fname = h.split(":", 1)[0]
+                if fname and fname not in files_to_read and len(files_to_read) < 10:
+                    files_to_read.append(fname)
+            if hits:
+                extra_hits.append(f"# grep {q}\n" + "\n".join(hits))
+
+        file_ctx = read_selected_files(sb.repo_dir, files_to_read, max_chars=26000)
+        if not file_ctx:
+            file_ctx = select_relevant_files(sb.repo_dir, all_files, issue)
+        if extra_hits:
+            file_ctx = "=== GREP HITS ===\n" + "\n".join(extra_hits)[:4000] + "\n\n" + file_ctx
+        return file_ctx, hypothesis
+    except Exception:
+        return select_relevant_files(sb.repo_dir, all_files, issue), ""
+
+
+def _attempt_repro_test(
+    sb: RepoSandbox,
+    issue: IssueCandidate,
+    context_files: str,
+    hypothesis: str,
+    or_client: OpenRouterClient,
+) -> tuple[bool, str, list[FileEdit]]:
+    """Stage 2a: For bug/security tracks, try writing a failing reproduction test first."""
+    assert sb.repo_dir is not None
+    if issue.track == "feature":
+        return False, "", []
+
+    prompt = (
+        f"Repository: {issue.repo} ({issue.language})\n"
+        f"Issue #{issue.number}: {issue.title}\n"
+        f"Hypothesis: {hypothesis or '(investigate from files)'}\n\n"
+        f"Issue Description:\n{issue.body[:3000]}\n\n"
+        f"Relevant files:\n{context_files[:20000]}\n"
+    )
+    try:
+        raw, _model = or_client.chat(
+            [
+                {"role": "system", "content": REPRO_TEST_PROMPT},
+                {"role": "user", "content": prompt},
+            ],
+            max_tokens=2048,
+            role="coding",
+        )
+        parsed = extract_json_object(raw)
+        raw_edits = parsed.get("edits") or []
+        edits = [
+            FileEdit(
+                path=str(e["path"]),
+                old_text=str(e.get("old_text", "")),
+                new_text=str(e.get("new_text", "")),
+            )
+            for e in raw_edits
+        ]
+        if not edits:
+            return False, "", []
+        sb.reset_changes()
+        apply_edits(sb.repo_dir, edits)
+        repro_res = sb.run_tests()
+        if repro_res.returncode != 0:
+            # Confirmed! The new test fails on unpatched code.
+            return True, repro_res.combined_output[-2500:], edits
+    except Exception:
+        pass
+    finally:
+        sb.reset_changes()
+
+    return False, "", []
 
 
 def attempt_fix(
@@ -115,35 +283,47 @@ def attempt_fix(
     test_timeout: int = 180,
     max_repair_attempts: int = 2,
 ) -> VerifiedFix | None:
-    """Clone issue.repo in cloud sandbox, verify baseline, fix with OpenRouter, verify tests."""
+    """Clone issue.repo in cloud sandbox, investigate, reproduce (TDD), fix, and verify tests."""
     with RepoSandbox(issue.repo, timeout=test_timeout) as sb:
         baseline = sb.setup_and_baseline_test()
-        if baseline is None:
-            return None
-        # Only proceed when baseline test environment actually runs cleanly.
-        if baseline.returncode != 0:
+        if baseline is None or baseline.returncode != 0:
             return None
 
         assert sb.repo_dir is not None
         all_files = sb.list_files()
-        context_files = select_relevant_files(sb.repo_dir, all_files, issue)
+
+        # Stage 1: Investigate & locate exact files.
+        context_files, hypothesis = _investigate_issue(sb, all_files, issue, or_client)
+
+        # Stage 2a: Reproduce-First TDD test (for bugs & security/perf).
+        repro_verified, repro_output, repro_edits = _attempt_repro_test(
+            sb, issue, context_files, hypothesis, or_client
+        )
+
+        repro_section = (
+            f"\nConfirmed failing reproduction test output (repro edits will be kept or you can refine them):\n{repro_output[-1500:]}\n"
+            if repro_verified
+            else ""
+        )
 
         user_prompt = (
-            f"Repository: {issue.repo} (language: {issue.language})\n"
+            f"Repository: {issue.repo} (language: {issue.language}, track: {issue.track})\n"
             f"Issue #{issue.number}: {issue.title}\n"
-            f"Issue URL: {issue.url}\n\n"
-            f"Issue Description:\n{issue.body[:4000]}\n\n"
+            f"Issue URL: {issue.url}\n"
+            f"Investigation Hypothesis: {hypothesis or '(see files below)'}\n\n"
+            f"Issue Description:\n{issue.body[:4000]}\n"
+            f"{repro_section}\n"
             f"Repository file tree (partial):\n" + "\n".join(all_files[:120]) + "\n\n"
             f"Relevant file contents:\n{context_files}\n"
         )
 
         messages: list[dict[str, str]] = [
-            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "system", "content": FIX_PROMPT},
             {"role": "user", "content": user_prompt},
         ]
 
         for _attempt in range(max_repair_attempts + 1):
-            raw_reply, model_used = or_client.chat(messages)
+            raw_reply, model_used = or_client.chat(messages, role="coding")
             try:
                 parsed = extract_json_object(raw_reply)
                 raw_edits = parsed.get("edits") or []
@@ -158,6 +338,14 @@ def attempt_fix(
                 if not edits:
                     raise SandboxError("Model returned zero edits.")
                 sb.reset_changes()
+                # If we had a verified repro test and model didn't touch that test file, apply repro test too.
+                edited_paths = {e.path.strip().lstrip("/") for e in edits}
+                for re_edit in repro_edits:
+                    if re_edit.path.strip().lstrip("/") not in edited_paths:
+                        try:
+                            apply_edits(sb.repo_dir, [re_edit])
+                        except Exception:
+                            pass
                 apply_edits(sb.repo_dir, edits)
             except Exception as exc:
                 messages.append({"role": "assistant", "content": raw_reply[:3000]})
@@ -171,7 +359,7 @@ def attempt_fix(
 
             after = sb.run_tests()
             diff = sb.git_diff().strip()
-            if after.returncode == 0 and diff and len(diff) <= 40000:
+            if after.returncode == 0 and diff and len(diff) <= 45000:
                 return VerifiedFix(
                     issue=issue,
                     model_used=model_used,
@@ -182,6 +370,9 @@ def attempt_fix(
                     test_command=" ".join(sb.test_cmd),
                     baseline_result=baseline,
                     after_result=after,
+                    hypothesis=hypothesis,
+                    repro_verified=repro_verified,
+                    repro_output=repro_output,
                 )
 
             messages.append({"role": "assistant", "content": raw_reply[:3000]})
