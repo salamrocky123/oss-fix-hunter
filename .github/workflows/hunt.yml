@@ -1,0 +1,55 @@
+name: Cloud OSS Fix Hunter
+
+on:
+  schedule:
+    # Runs every 2 hours in GitHub Actions cloud (12 runs/day x 2 verified fixes = up to 24/day)
+    - cron: "0 */2 * * *"
+  workflow_dispatch:
+    inputs:
+      max_candidates:
+        description: "Max verified candidate fixes to produce in this run"
+        required: false
+        default: "2"
+      languages:
+        description: "Comma-separated languages (e.g. Python,JavaScript,TypeScript,Go,Rust)"
+        required: false
+        default: "Python,JavaScript,TypeScript,Go,Rust"
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: oss-fix-hunter
+  cancel-in-progress: false
+
+jobs:
+  hunt:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout hunter repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Ensure candidate-fix label exists
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh label create "candidate-fix" --color "0E8A16" --description "Verified open-source fix ready for review" --force
+          gh label create "approved" --color "1D76DB" --description "Human-approved: trigger cloud PR submission" --force
+
+      - name: Run Cloud OSS Fix Hunter
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HUNTER_TRACKER_REPO: ${{ github.repository }}
+          HUNTER_MAX_CANDIDATES: ${{ github.event.inputs.max_candidates || '2' }}
+          HUNTER_LANGUAGES: ${{ github.event.inputs.languages || 'Python,JavaScript,TypeScript,Go,Rust' }}
+          PYTHONPATH: src
+        run: |
+          python3 -m oss_hunter.cli hunt
