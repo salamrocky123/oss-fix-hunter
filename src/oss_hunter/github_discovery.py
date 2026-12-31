@@ -86,18 +86,19 @@ def build_track_queries(tracks: tuple[str, ...], languages: tuple[str, ...]) -> 
     for track in tracks:
         for lang in langs:
             l_tok = f"language:{lang.lower()}"
+            base = f"is:issue is:open no:assignee -linked:pr {l_tok}"
             if track == "security_perf":
-                queries.append((track, f'is:issue is:open no:assignee label:security {l_tok}'))
-                queries.append((track, f'is:issue is:open no:assignee label:performance {l_tok}'))
+                queries.append((track, f'{base} label:security'))
+                queries.append((track, f'{base} label:performance'))
             elif track == "heavy_bug":
-                queries.append((track, f'is:issue is:open no:assignee label:bug label:confirmed {l_tok}'))
-                queries.append((track, f'is:issue is:open no:assignee label:bug label:regression {l_tok}'))
-                queries.append((track, f'is:issue is:open no:assignee label:bug {l_tok}'))
+                queries.append((track, f'{base} label:bug label:confirmed'))
+                queries.append((track, f'{base} label:bug label:regression'))
+                queries.append((track, f'{base} label:bug'))
             elif track == "feature":
-                queries.append((track, f'is:issue is:open no:assignee label:enhancement label:"help wanted" {l_tok}'))
+                queries.append((track, f'{base} label:enhancement label:"help wanted"'))
             elif track == "good_first_bug":
-                queries.append((track, f'is:issue is:open no:assignee label:bug label:"good first issue" {l_tok}'))
-                queries.append((track, f'is:issue is:open no:assignee label:bug label:"help wanted" {l_tok}'))
+                queries.append((track, f'{base} label:bug label:"good first issue"'))
+                queries.append((track, f'{base} label:bug label:"help wanted"'))
 
     return queries
 
@@ -330,9 +331,6 @@ class GitHubClient:
                     continue
 
                 issue_number = int(item.get("number") or 0)
-                if self.has_open_linked_pr(repo, issue_number):
-                    stats["has_pr"] += 1
-                    continue
 
                 if repo not in policy_cache:
                     policy_cache[repo] = self.check_repo_policy(repo)

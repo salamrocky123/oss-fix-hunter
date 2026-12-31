@@ -286,19 +286,29 @@ def attempt_fix(
     """Clone issue.repo in cloud sandbox, investigate, reproduce (TDD), fix, and verify tests."""
     with RepoSandbox(issue.repo, timeout=test_timeout) as sb:
         baseline = sb.setup_and_baseline_test()
-        if baseline is None or baseline.returncode != 0:
+        if baseline is None:
+            print(f"[fixer] {issue.repo}#{issue.number}: no supported test runner detected.", flush=True)
             return None
+        if baseline.returncode != 0:
+            print(
+                f"[fixer] {issue.repo}#{issue.number}: baseline failed (rc={baseline.returncode}, cmd={' '.join(sb.test_cmd)}).",
+                flush=True,
+            )
+            return None
+        print(f"[fixer] {issue.repo}#{issue.number}: baseline PASS ({' '.join(sb.test_cmd)}).", flush=True)
 
         assert sb.repo_dir is not None
         all_files = sb.list_files()
 
         # Stage 1: Investigate & locate exact files.
         context_files, hypothesis = _investigate_issue(sb, all_files, issue, or_client)
+        print(f"[fixer] {issue.repo}#{issue.number}: Stage 1 complete (ctx={len(context_files)} chars).", flush=True)
 
         # Stage 2a: Reproduce-First TDD test (for bugs & security/perf).
         repro_verified, repro_output, repro_edits = _attempt_repro_test(
             sb, issue, context_files, hypothesis, or_client
         )
+        print(f"[fixer] {issue.repo}#{issue.number}: Stage 2a repro_verified={repro_verified}.", flush=True)
 
         repro_section = (
             f"\nConfirmed failing reproduction test output (repro edits will be kept or you can refine them):\n{repro_output[-1500:]}\n"
@@ -322,7 +332,7 @@ def attempt_fix(
             {"role": "user", "content": user_prompt},
         ]
 
-        for _attempt in range(max_repair_attempts + 1):
+        for attempt_idx in range(max_repair_attempts + 1):
             raw_reply, model_used = or_client.chat(messages, role="coding")
             try:
                 parsed = extract_json_object(raw_reply)
@@ -348,6 +358,10 @@ def attempt_fix(
                             pass
                 apply_edits(sb.repo_dir, edits)
             except Exception as exc:
+                print(
+                    f"[fixer] {issue.repo}#{issue.number}: attempt {attempt_idx + 1} ({model_used}) edit apply failed: {exc}",
+                    flush=True,
+                )
                 messages.append({"role": "assistant", "content": raw_reply[:3000]})
                 messages.append(
                     {
@@ -359,6 +373,10 @@ def attempt_fix(
 
             after = sb.run_tests()
             diff = sb.git_diff().strip()
+            print(
+                f"[fixer] {issue.repo}#{issue.number}: attempt {attempt_idx + 1} ({model_used}) rc={after.returncode}, diff_bytes={len(diff)}",
+                flush=True,
+            )
             if after.returncode == 0 and diff and len(diff) <= 45000:
                 return VerifiedFix(
                     issue=issue,
