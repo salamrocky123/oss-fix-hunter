@@ -45,7 +45,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        language: [Python, JavaScript, TypeScript, Go]
+        language: [Python, JavaScript, TypeScript, Go, Rust]
     steps:
       - name: Checkout hunter repository
         uses: actions/checkout@v4
@@ -64,6 +64,7 @@ jobs:
           HUNTER_LANGUAGES: ${{ matrix.language }}
           HUNTER_TRACKS: ${{ github.event.inputs.tracks || 'security_perf,heavy_bug,feature,good_first_bug' }}
           HUNTER_MAX_PER_REPO: "1"
+          HUNTER_TEST_TIMEOUT: ${{ matrix.language == 'Rust' && '180' || '90' }}
           HUNTER_MAX_RUN_SECONDS: "1500"
           PYTHONPATH: src
           PYTHONUNBUFFERED: "1"
