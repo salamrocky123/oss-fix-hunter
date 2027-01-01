@@ -99,6 +99,9 @@ def detect_test_command(repo_dir: Path) -> tuple[list[str], list[list[str]]]:
         setup_cmds = [
             ["python3", "-m", "venv", str(venv_dir)],
             [venv_python, "-m", "pip", "install", "-q", "--upgrade", "pip", "pytest"],
+            [venv_python, "-m", "pip", "install", "-q", "-e", ".[dev,test]"],
+            [venv_python, "-m", "pip", "install", "-q", "-e", ".[test]"],
+            [venv_python, "-m", "pip", "install", "-q", "-e", ".[dev]"],
             [venv_python, "-m", "pip", "install", "-q", "-e", "."],
         ]
         return ([venv_python, "-m", "pytest", "-q"], setup_cmds)
@@ -233,9 +236,18 @@ class RepoSandbox:
             return None
         self.test_cmd = test_cmd
 
+        editable_installed = False
         for scmd in setup_cmds:
+            joined = " ".join(scmd)
+            if "pip install -q -e " in joined:
+                if editable_installed:
+                    continue
+                res = _run(scmd, cwd=self.repo_dir, timeout=self.timeout)
+                if res.returncode == 0:
+                    editable_installed = True
+                continue
             res = _run(scmd, cwd=self.repo_dir, timeout=self.timeout)
-            if res.returncode != 0 and "pip install -q -e ." not in " ".join(scmd):
+            if res.returncode != 0:
                 return res
 
         return _run(self.test_cmd, cwd=self.repo_dir, timeout=self.timeout)

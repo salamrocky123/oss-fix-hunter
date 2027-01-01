@@ -139,7 +139,7 @@ def extract_issue_symbols(issue: IssueCandidate) -> list[str]:
     return seen
 
 
-def read_selected_files(repo_dir: Path, paths: list[str], max_chars: int = 28000) -> str:
+def read_selected_files(repo_dir: Path, paths: list[str], max_chars: int = 48000) -> str:
     """Read requested repository files safely up to max_chars."""
     root = repo_dir.resolve()
     blocks: list[str] = []
@@ -162,7 +162,10 @@ def read_selected_files(repo_dir: Path, paths: list[str], max_chars: int = 28000
             content = p.read_text(encoding="utf-8", errors="replace")
         except Exception:
             continue
-        snippet = content[:7000]
+        if len(content) > 16000:
+            snippet = content[:12000] + "\n... [middle truncated] ...\n" + content[-4000:]
+        else:
+            snippet = content
         block = f"=== FILE: {norm} ===\n{snippet}\n"
         if used + len(block) > max_chars:
             break
@@ -250,7 +253,7 @@ def _investigate_issue(
             if hits:
                 extra_hits.append(f"# grep {q}\n" + "\n".join(hits))
 
-        file_ctx = read_selected_files(sb.repo_dir, files_to_read, max_chars=26000)
+        file_ctx = read_selected_files(sb.repo_dir, files_to_read, max_chars=45000)
         if not file_ctx:
             file_ctx = select_relevant_files(sb.repo_dir, all_files, issue)
         if extra_hits:
@@ -376,14 +379,12 @@ def attempt_fix(
                 if not edits:
                     raise SandboxError("Model returned zero edits.")
                 sb.reset_changes()
-                # If we had a verified repro test and model didn't touch that test file, apply repro test too.
-                edited_paths = {e.path.strip().lstrip("/") for e in edits}
+                # Always restore verified repro test first so model can either keep or refine it.
                 for re_edit in repro_edits:
-                    if re_edit.path.strip().lstrip("/") not in edited_paths:
-                        try:
-                            apply_edits(sb.repo_dir, [re_edit])
-                        except Exception:
-                            pass
+                    try:
+                        apply_edits(sb.repo_dir, [re_edit])
+                    except Exception:
+                        pass
                 apply_edits(sb.repo_dir, edits)
             except Exception as exc:
                 print(

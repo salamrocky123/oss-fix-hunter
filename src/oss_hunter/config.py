@@ -17,7 +17,7 @@ class HunterConfig:
     github_token: str = ""
     tracker_repo: str = ""
     max_candidates_per_run: int = 2
-    max_issues_to_scan: int = 24
+    max_issues_to_scan: int = 36
     max_per_repo: int = 1
     max_repair_attempts: int = 2
     min_stars: int = 10
@@ -68,7 +68,7 @@ class HunterConfig:
                 os.environ.get("GITHUB_REPOSITORY", ""),
             ).strip(),
             max_candidates_per_run=int(os.environ.get("HUNTER_MAX_CANDIDATES", "2")),
-            max_issues_to_scan=int(os.environ.get("HUNTER_MAX_SCAN", "24")),
+            max_issues_to_scan=int(os.environ.get("HUNTER_MAX_SCAN", "36")),
             max_per_repo=int(os.environ.get("HUNTER_MAX_PER_REPO", "1")),
             max_repair_attempts=int(os.environ.get("HUNTER_MAX_REPAIRS", "2")),
             min_stars=int(os.environ.get("HUNTER_MIN_STARS", "10")),
