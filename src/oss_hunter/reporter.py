@@ -34,6 +34,9 @@ def build_candidate_issue_body(fix: VerifiedFix) -> str:
         "track": fix.issue.track,
         "impact_score": fix.issue.impact_score,
         "repro_verified": fix.repro_verified,
+        "root_cause": fix.root_cause[:600],
+        "fix_summary": fix.fix_summary[:600],
+        "test_command": fix.test_command[:200],
     }
     track_name = TRACK_DISPLAY.get(fix.issue.track, fix.issue.track)
     disclosure_note = (
