@@ -31,12 +31,12 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh label create "candidate-fix" --color "0E8A16" --description "Verified open-source fix ready for review" --force
-          gh label create "approved" --color "1D76DB" --description "Human-approved: trigger cloud PR submission" --force
-          gh label create "track:security-perf" --color "B60205" --description "High-impact security or performance issue" --force
-          gh label create "track:heavy-bug" --color "D93F0B" --description "Confirmed heavy bug or regression" --force
-          gh label create "track:feature" --color "5319E7" --description "Requested help-wanted feature" --force
-          gh label create "track:good-first-bug" --color "0075CA" --description "Good first bug issue" --force
+          gh label create "candidate-fix" -R "${{ github.repository }}" --color "0E8A16" --description "Verified open-source fix ready for review" --force
+          gh label create "approved" -R "${{ github.repository }}" --color "1D76DB" --description "Human-approved: trigger cloud PR submission" --force
+          gh label create "track:security-perf" -R "${{ github.repository }}" --color "B60205" --description "High-impact security or performance issue" --force
+          gh label create "track:heavy-bug" -R "${{ github.repository }}" --color "D93F0B" --description "Confirmed heavy bug or regression" --force
+          gh label create "track:feature" -R "${{ github.repository }}" --color "5319E7" --description "Requested help-wanted feature" --force
+          gh label create "track:good-first-bug" -R "${{ github.repository }}" --color "0075CA" --description "Good first bug issue" --force
 
   hunt:
     needs: setup-labels
