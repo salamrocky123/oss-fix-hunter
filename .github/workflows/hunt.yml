@@ -11,9 +11,9 @@ on:
         required: false
         default: "2"
       languages:
-        description: "Comma-separated languages (e.g. Python,JavaScript,TypeScript,Go,Rust)"
+        description: "Comma-separated languages (e.g. Python,JavaScript,TypeScript,Go)"
         required: false
-        default: "Python,JavaScript,TypeScript,Go,Rust"
+        default: "Python,JavaScript,TypeScript,Go"
       tracks:
         description: "Comma-separated tracks (security_perf,heavy_bug,feature,good_first_bug)"
         required: false
@@ -57,7 +57,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           HUNTER_TRACKER_REPO: ${{ github.repository }}
           HUNTER_MAX_CANDIDATES: ${{ github.event.inputs.max_candidates || '2' }}
-          HUNTER_LANGUAGES: ${{ github.event.inputs.languages || 'Python,JavaScript,TypeScript,Go,Rust' }}
+          HUNTER_LANGUAGES: ${{ github.event.inputs.languages || 'Python,JavaScript,TypeScript,Go' }}
           HUNTER_TRACKS: ${{ github.event.inputs.tracks || 'security_perf,heavy_bug,feature,good_first_bug' }}
           HUNTER_MAX_PER_REPO: "1"
           PYTHONPATH: src
