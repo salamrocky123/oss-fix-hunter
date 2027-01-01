@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
+import signal
 import subprocess
 import tempfile
 from dataclasses import dataclass
@@ -34,36 +36,40 @@ class SandboxError(RuntimeError):
     """Raised when sandbox operations fail."""
 
 
-def _run(cmd: list[str], cwd: Path, timeout: int = 180, env: dict[str, str] | None = None) -> CommandResult:
+def _run(cmd: list[str], cwd: Path, timeout: int = 90, env: dict[str, str] | None = None) -> CommandResult:
     proc_env = os.environ.copy()
     if env:
         proc_env.update(env)
     proc_env.setdefault("CI", "true")
     proc_env.setdefault("GIT_TERMINAL_PROMPT", "0")
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(cwd),
+        env=proc_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
     try:
-        completed = subprocess.run(
-            cmd,
-            cwd=str(cwd),
-            env=proc_env,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
+        stdout, stderr = proc.communicate(timeout=timeout)
         return CommandResult(
             command=" ".join(cmd),
-            returncode=completed.returncode,
-            stdout=completed.stdout[-12000:],
-            stderr=completed.stderr[-12000:],
+            returncode=proc.returncode,
+            stdout=(stdout or "")[-12000:],
+            stderr=(stderr or "")[-12000:],
         )
-    except subprocess.TimeoutExpired as exc:
-        out = (exc.stdout or "") if isinstance(exc.stdout, str) else ""
-        err = (exc.stderr or "") if isinstance(exc.stderr, str) else ""
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        stdout, stderr = proc.communicate()
         return CommandResult(
             command=" ".join(cmd),
             returncode=124,
-            stdout=out[-6000:],
-            stderr=(err + f"\nTimed out after {timeout}s")[-6000:],
+            stdout=(stdout or "")[-6000:],
+            stderr=((stderr or "") + f"\nTimed out after {timeout}s")[-6000:],
         )
 
 
@@ -133,6 +139,11 @@ def apply_edits(repo_dir: Path, edits: list[FileEdit]) -> list[str]:
         if not target.exists():
             raise SandboxError(f"Target file does not exist: {rel}")
 
+        if not edit.old_text:
+            raise SandboxError(
+                f"old_text cannot be empty when editing existing file {rel}; provide the exact snippet to replace"
+            )
+
         original = target.read_text(encoding="utf-8", errors="replace")
         count = original.count(edit.old_text)
         if count == 0:
@@ -150,7 +161,7 @@ def apply_edits(repo_dir: Path, edits: list[FileEdit]) -> list[str]:
 class RepoSandbox:
     """Context manager for a shallow-cloned temporary repository in the cloud runner."""
 
-    def __init__(self, repo: str, timeout: int = 180) -> None:
+    def __init__(self, repo: str, timeout: int = 90) -> None:
         self.repo = repo
         self.timeout = timeout
         self._tmpdir: tempfile.TemporaryDirectory[str] | None = None
@@ -173,7 +184,11 @@ class RepoSandbox:
 
     def __exit__(self, exc_type, exc, tb) -> None:
         if self._tmpdir is not None:
-            self._tmpdir.cleanup()
+            tmp_path = self._tmpdir.name
+            try:
+                self._tmpdir.cleanup()
+            except OSError:
+                shutil.rmtree(tmp_path, ignore_errors=True)
             self._tmpdir = None
 
     def setup_and_baseline_test(self) -> CommandResult | None:

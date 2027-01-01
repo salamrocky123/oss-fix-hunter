@@ -45,9 +45,17 @@ def cmd_hunt(cfg: HunterConfig, dry_run: bool = False) -> int:
     )
     print(f"[hunt] Found {len(candidates)} eligible active issues (sorted by impact).", flush=True)
 
+    started_at = time.monotonic()
     verified_count = 0
     for issue in candidates:
         if verified_count >= cfg.max_candidates_per_run:
+            break
+        elapsed = time.monotonic() - started_at
+        if elapsed >= cfg.max_run_seconds:
+            print(
+                f"[hunt] Reached soft time budget ({int(elapsed)}s >= {cfg.max_run_seconds}s); finishing cleanly.",
+                flush=True,
+            )
             break
         print(
             f"[hunt] Attempting [{issue.track} | score={issue.impact_score}] {issue.repo}#{issue.number}: {issue.title}",
@@ -61,37 +69,78 @@ def cmd_hunt(cfg: HunterConfig, dry_run: bool = False) -> int:
                 max_repair_attempts=cfg.max_repair_attempts,
             )
         except Exception as exc:
-            print(f"[hunt] Skipped {issue.repo}#{issue.number} due to error: {exc}")
+            print(f"[hunt] Skipped {issue.repo}#{issue.number} due to error: {exc}", flush=True)
             continue
 
         if fix is None:
-            print(f"[hunt] Could not verify a passing fix for {issue.repo}#{issue.number}.")
+            print(f"[hunt] Could not verify a passing fix for {issue.repo}#{issue.number}.", flush=True)
             continue
 
         verified_count += 1
-        print(f"[hunt] VERIFIED fix for {issue.repo}#{issue.number} via {fix.model_used}!")
+        print(f"[hunt] VERIFIED fix for {issue.repo}#{issue.number} via {fix.model_used}!", flush=True)
 
         if dry_run or not cfg.tracker_repo:
-            print(f"[hunt] Dry-run PR title: {fix.pr_title}")
+            print(f"[hunt] Dry-run PR title: {fix.pr_title}", flush=True)
             continue
 
         report_url = publish_candidate_issue(gh, cfg.tracker_repo, fix)
-        print(f"[hunt] Published review candidate: {report_url}")
+        print(f"[hunt] Published review candidate: {report_url}", flush=True)
 
-    print(f"[hunt] Completed. Verified candidates this run: {verified_count}")
+    print(f"[hunt] Completed. Verified candidates this run: {verified_count}", flush=True)
     return 0
 
 
 def cmd_submit(cfg: HunterConfig, tracker_issue_number: int) -> int:
     """Submit a human-approved candidate issue as an upstream PR, 100% in the cloud."""
-    if not cfg.github_token:
-        raise RuntimeError("GH_CONTRIB_TOKEN / GITHUB_TOKEN is required to submit PRs.")
     if not cfg.tracker_repo:
         raise RuntimeError("HUNTER_TRACKER_REPO / GITHUB_REPOSITORY is required.")
 
-    gh = GitHubClient(token=cfg.github_token)
-    issue_data = gh.request_json(f"/repos/{cfg.tracker_repo}/issues/{tracker_issue_number}")
+    tracker_token = (os.environ.get("GITHUB_TOKEN") or cfg.github_token).strip()
+    contrib_token = (os.environ.get("GH_CONTRIB_TOKEN") or "").strip()
+
+    if not tracker_token:
+        raise RuntimeError("GITHUB_TOKEN is required to read the tracker issue.")
+
+    tracker_gh = GitHubClient(token=tracker_token)
+    issue_data = tracker_gh.request_json(f"/repos/{cfg.tracker_repo}/issues/{tracker_issue_number}")
     meta, diff_text = parse_candidate_issue_body(str(issue_data.get("body") or ""))
+
+    if not contrib_token:
+        msg = (
+            "Could not submit PR: `GH_CONTRIB_TOKEN` repository secret is empty. "
+            "Create a GitHub Classic PAT with `public_repo` scope and save it as `GH_CONTRIB_TOKEN` in Settings -> Secrets -> Actions, "
+            "then re-run the `Submit Approved PR (Cloud)` workflow."
+        )
+        print(f"[submit] ERROR: {msg}", flush=True)
+        try:
+            tracker_gh.request_json(
+                f"/repos/{cfg.tracker_repo}/issues/{tracker_issue_number}/comments",
+                method="POST",
+                payload={"body": msg},
+            )
+        except Exception:
+            pass
+        return 1
+
+    contrib_gh = GitHubClient(token=contrib_token)
+    try:
+        me = contrib_gh.request_json("/user")
+    except Exception as exc:
+        msg = (
+            f"Could not submit PR: `GH_CONTRIB_TOKEN` failed authentication ({exc}). "
+            "Please replace `GH_CONTRIB_TOKEN` in Settings -> Secrets -> Actions with a valid GitHub Classic PAT (`public_repo` scope, starting with `ghp_` or `github_pat_`), "
+            "then re-run the `Submit Approved PR (Cloud)` workflow for this issue."
+        )
+        print(f"[submit] ERROR: {msg}", flush=True)
+        try:
+            tracker_gh.request_json(
+                f"/repos/{cfg.tracker_repo}/issues/{tracker_issue_number}/comments",
+                method="POST",
+                payload={"body": msg},
+            )
+        except Exception:
+            pass
+        return 1
 
     target_repo = str(meta["target_repo"])
     issue_number = int(meta["issue_number"])
@@ -99,12 +148,11 @@ def cmd_submit(cfg: HunterConfig, tracker_issue_number: int) -> int:
     pr_title = str(meta.get("pr_title") or f"fix: resolve #{issue_number}")
     requires_disclosure = bool(meta.get("requires_ai_disclosure", False))
 
-    me = gh.request_json("/user")
     my_login = str(me["login"])
     my_email = str(me.get("email") or f"{my_login}@users.noreply.github.com")
 
-    print(f"[submit] Forking {target_repo} into {my_login}...")
-    fork_data = gh.request_json(f"/repos/{target_repo}/forks", method="POST", payload={})
+    print(f"[submit] Forking {target_repo} into {my_login}...", flush=True)
+    fork_data = contrib_gh.request_json(f"/repos/{target_repo}/forks", method="POST", payload={})
     fork_full_name = str(fork_data["full_name"])
     # Wait briefly for GitHub fork provisioning.
     time.sleep(5)
@@ -112,7 +160,7 @@ def cmd_submit(cfg: HunterConfig, tracker_issue_number: int) -> int:
     branch_name = f"fix/issue-{issue_number}"
     with tempfile.TemporaryDirectory(prefix="oss-submit-") as tmp:
         repo_dir = Path(tmp) / "repo"
-        fork_url = f"https://x-access-token:{cfg.github_token}@github.com/{fork_full_name}.git"
+        fork_url = f"https://x-access-token:{contrib_token}@github.com/{fork_full_name}.git"
         upstream_url = f"https://github.com/{target_repo}.git"
 
         subprocess.run(["git", "clone", "--depth=1", upstream_url, str(repo_dir)], check=True)
@@ -140,7 +188,7 @@ def cmd_submit(cfg: HunterConfig, tracker_issue_number: int) -> int:
         f"This PR addresses #{issue_number} with a minimal fix and passing test verification.{disclosure_line}"
     )
 
-    pr = gh.request_json(
+    pr = contrib_gh.request_json(
         f"/repos/{target_repo}/pulls",
         method="POST",
         payload={
@@ -151,14 +199,14 @@ def cmd_submit(cfg: HunterConfig, tracker_issue_number: int) -> int:
         },
     )
     pr_url = str(pr.get("html_url") or "")
-    print(f"[submit] Opened PR: {pr_url}")
+    print(f"[submit] Opened PR: {pr_url}", flush=True)
 
-    gh.request_json(
+    tracker_gh.request_json(
         f"/repos/{cfg.tracker_repo}/issues/{tracker_issue_number}/comments",
         method="POST",
         payload={"body": f"Submitted upstream PR: {pr_url}"},
     )
-    gh.request_json(
+    tracker_gh.request_json(
         f"/repos/{cfg.tracker_repo}/issues/{tracker_issue_number}",
         method="PATCH",
         payload={"state": "closed"},

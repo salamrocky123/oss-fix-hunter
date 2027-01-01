@@ -85,6 +85,9 @@ def test_apply_edits_modifies_and_creates_and_blocks_traversal(tmp_path: Path) -
     with pytest.raises(SandboxError):
         apply_edits(tmp_path, [FileEdit(path="../escape.py", old_text="", new_text="bad")])
 
+    with pytest.raises(SandboxError, match="old_text cannot be empty"):
+        apply_edits(tmp_path, [FileEdit(path="app.py", old_text="", new_text="overwrite")])
+
 
 def test_extract_json_object_and_symbols() -> None:
     raw = 'Here is the fix:\n```json\n{"pr_title": "fix: bug", "edits": []}\n```'

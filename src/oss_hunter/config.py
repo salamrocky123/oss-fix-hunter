@@ -24,8 +24,9 @@ class HunterConfig:
     active_pr_days: int = 30
     languages: tuple[str, ...] = DEFAULT_LANGUAGES
     tracks: tuple[str, ...] = DEFAULT_TRACKS
-    test_timeout_seconds: int = 180
+    test_timeout_seconds: int = 90
     model_timeout_seconds: int = 90
+    max_run_seconds: int = 2100
     preferred_model_keywords: tuple[str, ...] = field(
         default_factory=lambda: (
             "coder",
@@ -74,6 +75,7 @@ class HunterConfig:
             active_pr_days=int(os.environ.get("HUNTER_ACTIVE_PR_DAYS", "30")),
             languages=languages,
             tracks=tracks,
-            test_timeout_seconds=int(os.environ.get("HUNTER_TEST_TIMEOUT", "180")),
+            test_timeout_seconds=int(os.environ.get("HUNTER_TEST_TIMEOUT", "90")),
             model_timeout_seconds=int(os.environ.get("HUNTER_MODEL_TIMEOUT", "90")),
+            max_run_seconds=int(os.environ.get("HUNTER_MAX_RUN_SECONDS", "2100")),
         )
