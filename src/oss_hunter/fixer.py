@@ -23,38 +23,35 @@ Limit files_to_read to at most 8 existing files from the repository list.
 """
 
 REPRO_TEST_PROMPT = """You are a senior open-source engineer following strict Reproduce-First TDD.
-Write ONLY a focused unit test (by adding a test case to an existing test file or creating a new test file) that reproduces the reported bug BEFORE any production code is changed.
+Write ONLY a focused unit test (adding a test to an existing test file or creating a new test file) that reproduces the reported bug BEFORE any production code is changed.
 Do NOT modify production/source code yet — ONLY tests.
-Output ONLY a valid JSON object (no markdown fences, no commentary):
-{
-  "edits": [
-    {
-      "path": "relative/path/to/test_file",
-      "old_text": "exact unique snippet from existing test file (or empty string ONLY for a brand new test file)",
-      "new_text": "replacement or new file content"
-    }
-  ]
-}
+Output ONLY one or more edit blocks in this exact format (no JSON escaping needed):
+
+<<<EDIT relative/path/to/test_file>>>
+<<<OLD>>>
+exact unique lines from the existing file (leave empty ONLY when creating a brand new file)
+<<<NEW>>>
+replacement or new file content
+<<<END>>>
 """
 
 FIX_PROMPT = """You are a senior open-source software engineer solving a real issue in a repository.
 Rules:
-1. Make the smallest, cleanest, most idiomatic change that directly resolves the issue (bug fix, security/perf improvement, or requested feature).
+1. Make the smallest, cleanest, most idiomatic change that directly resolves the issue.
 2. Ensure focused unit tests cover the fix/feature and pass cleanly.
 3. Never touch unrelated files, formatting, or dependencies.
-4. Output ONLY a valid JSON object (no markdown fences, no commentary) with this exact schema:
-{
-  "root_cause": "1-2 sentence explanation of the bug or feature requirement",
-  "fix_summary": "1-2 sentence explanation of the change and test coverage",
-  "pr_title": "concise conventional PR title (e.g. fix: handle null token in parser or feat: support --json flag)",
-  "edits": [
-    {
-      "path": "relative/path/to/file",
-      "old_text": "exact unique snippet from the existing file (or empty string ONLY when creating a brand new file)",
-      "new_text": "replacement text"
-    }
-  ]
-}
+4. Output using this exact plain-text format (NO JSON escaping needed):
+
+PR_TITLE: concise conventional PR title (e.g. fix: handle null token in parser)
+ROOT_CAUSE: 1-2 sentence explanation of the bug or feature requirement
+FIX_SUMMARY: 1-2 sentence explanation of the change and test coverage
+
+<<<EDIT relative/path/to/file>>>
+<<<OLD>>>
+exact unique lines from the existing file (leave empty ONLY when creating a brand new file)
+<<<NEW>>>
+replacement lines
+<<<END>>>
 """
 
 
@@ -74,6 +71,12 @@ class VerifiedFix:
     repro_output: str = ""
 
 
+EDIT_BLOCK_RE = re.compile(
+    r"<<<EDIT\s+([^>\n]+?)>>>\s*<<<OLD>>>\n?(.*?)\n?<<<NEW>>>\n?(.*?)\n?<<<END>>>",
+    re.S,
+)
+
+
 def extract_json_object(raw: str) -> dict:
     """Extract the first JSON object from an LLM response (handling optional markdown fences)."""
     text = raw.strip()
@@ -85,6 +88,40 @@ def extract_json_object(raw: str) -> dict:
     if start == -1 or end == -1 or end <= start:
         raise ValueError("No JSON object found in model output.")
     return json.loads(text[start : end + 1])
+
+
+def parse_edit_response(raw: str) -> tuple[dict[str, str], list[FileEdit]]:
+    """Parse either <<<EDIT>>> blocks (preferred) or legacy JSON edit responses."""
+    blocks = EDIT_BLOCK_RE.findall(raw)
+    if blocks:
+        meta: dict[str, str] = {}
+        for key in ("PR_TITLE", "ROOT_CAUSE", "FIX_SUMMARY"):
+            m = re.search(rf"^{key}:\s*(.+)$", raw, re.M)
+            if m:
+                meta[key.lower()] = m.group(1).strip()
+        edits = [
+            FileEdit(path=path.strip(), old_text=old_text, new_text=new_text)
+            for path, old_text, new_text in blocks
+            if path.strip()
+        ]
+        return meta, edits
+
+    parsed = extract_json_object(raw)
+    raw_edits = parsed.get("edits") or []
+    edits = [
+        FileEdit(
+            path=str(e["path"]),
+            old_text=str(e.get("old_text", "")),
+            new_text=str(e.get("new_text", "")),
+        )
+        for e in raw_edits
+    ]
+    meta = {
+        "pr_title": str(parsed.get("pr_title") or "").strip(),
+        "root_cause": str(parsed.get("root_cause") or "").strip(),
+        "fix_summary": str(parsed.get("fix_summary") or "").strip(),
+    }
+    return meta, edits
 
 
 def extract_issue_symbols(issue: IssueCandidate) -> list[str]:
@@ -194,7 +231,7 @@ def _investigate_issue(
                 {"role": "system", "content": INVESTIGATE_PROMPT},
                 {"role": "user", "content": prompt},
             ],
-            max_tokens=1024,
+            max_tokens=4096,
             role="reasoning",
         )
         plan = extract_json_object(raw)
@@ -248,19 +285,10 @@ def _attempt_repro_test(
                 {"role": "system", "content": REPRO_TEST_PROMPT},
                 {"role": "user", "content": prompt},
             ],
-            max_tokens=2048,
+            max_tokens=8000,
             role="coding",
         )
-        parsed = extract_json_object(raw)
-        raw_edits = parsed.get("edits") or []
-        edits = [
-            FileEdit(
-                path=str(e["path"]),
-                old_text=str(e.get("old_text", "")),
-                new_text=str(e.get("new_text", "")),
-            )
-            for e in raw_edits
-        ]
+        _meta, edits = parse_edit_response(raw)
         if not edits:
             return False, "", []
         sb.reset_changes()
@@ -344,16 +372,7 @@ def attempt_fix(
         for attempt_idx in range(max_repair_attempts + 1):
             raw_reply, model_used = or_client.chat(messages, role="coding")
             try:
-                parsed = extract_json_object(raw_reply)
-                raw_edits = parsed.get("edits") or []
-                edits = [
-                    FileEdit(
-                        path=str(e["path"]),
-                        old_text=str(e.get("old_text", "")),
-                        new_text=str(e.get("new_text", "")),
-                    )
-                    for e in raw_edits
-                ]
+                meta, edits = parse_edit_response(raw_reply)
                 if not edits:
                     raise SandboxError("Model returned zero edits.")
                 sb.reset_changes()
@@ -375,7 +394,10 @@ def attempt_fix(
                 messages.append(
                     {
                         "role": "user",
-                        "content": f"Your edits could not be applied: {exc}. Please return a corrected JSON object with exact unique old_text snippets.",
+                        "content": (
+                            f"Your edits could not be applied: {exc}. "
+                            "Please return valid <<<EDIT path>>> / <<<OLD>>> / <<<NEW>>> / <<<END>>> blocks with exact unique lines from the file."
+                        ),
                     }
                 )
                 continue
@@ -390,9 +412,9 @@ def attempt_fix(
                 return VerifiedFix(
                     issue=issue,
                     model_used=model_used,
-                    root_cause=str(parsed.get("root_cause") or "").strip(),
-                    fix_summary=str(parsed.get("fix_summary") or "").strip(),
-                    pr_title=str(parsed.get("pr_title") or f"fix: resolve #{issue.number}").strip(),
+                    root_cause=str(meta.get("root_cause") or "").strip(),
+                    fix_summary=str(meta.get("fix_summary") or "").strip(),
+                    pr_title=str(meta.get("pr_title") or f"fix: resolve #{issue.number}").strip(),
                     diff=diff,
                     test_command=" ".join(sb.test_cmd),
                     baseline_result=baseline,
@@ -410,7 +432,7 @@ def attempt_fix(
                         f"Tests failed (exit code {after.returncode}) or diff was empty.\n"
                         f"Test command: {' '.join(sb.test_cmd)}\n"
                         f"Test output:\n{after.combined_output[-4000:]}\n\n"
-                        "Please fix the issue and return the updated JSON object."
+                        "Please fix the issue and return updated <<<EDIT path>>> / <<<OLD>>> / <<<NEW>>> / <<<END>>> blocks."
                     ),
                 }
             )

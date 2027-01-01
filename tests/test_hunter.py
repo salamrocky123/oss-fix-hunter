@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from oss_hunter.fixer import VerifiedFix, extract_issue_symbols, extract_json_object
+from oss_hunter.fixer import VerifiedFix, extract_issue_symbols, extract_json_object, parse_edit_response
 from oss_hunter.github_discovery import (
     IssueCandidate,
     PolicyCheck,
@@ -162,3 +162,25 @@ def test_reporter_v2_tdd_roundtrip() -> None:
     assert meta["track"] == "heavy_bug"
     assert meta["repro_verified"] is True
     assert "+return a + b" in diff
+
+
+def test_parse_edit_response_blocks() -> None:
+    raw = """PR_TITLE: fix: quote handling in parser
+ROOT_CAUSE: Double quotes broke unescaped string matching.
+FIX_SUMMARY: Handle quotes properly and add test.
+
+<<<EDIT src/parser.py>>>
+<<<OLD>>>
+if token == "bad":
+    return None
+<<<NEW>>>
+if token == "bad":
+    return ""
+<<<END>>>
+"""
+    meta, edits = parse_edit_response(raw)
+    assert meta["pr_title"] == "fix: quote handling in parser"
+    assert "Double quotes" in meta["root_cause"]
+    assert len(edits) == 1
+    assert edits[0].path == "src/parser.py"
+    assert 'return ""' in edits[0].new_text

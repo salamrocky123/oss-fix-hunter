@@ -6,7 +6,7 @@ import os
 from dataclasses import dataclass, field
 
 DEFAULT_TRACKS = ("security_perf", "heavy_bug", "feature", "good_first_bug")
-DEFAULT_LANGUAGES = ("Python", "JavaScript", "TypeScript", "Go", "Rust")
+DEFAULT_LANGUAGES = ("Python", "JavaScript", "TypeScript", "Go")
 
 
 @dataclass(frozen=True)

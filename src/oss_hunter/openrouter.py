@@ -134,8 +134,8 @@ class OpenRouterClient:
         self,
         messages: list[dict[str, str]],
         temperature: float = 0.1,
-        max_tokens: int = 4096,
-        max_models_to_try: int = 6,
+        max_tokens: int = 12000,
+        max_models_to_try: int = 8,
         role: str = "coding",
     ) -> tuple[str, str]:
         """Return (assistant_content, model_id_used). Retries across free models on error."""
@@ -154,6 +154,7 @@ class OpenRouterClient:
                     "messages": messages,
                     "temperature": temperature,
                     "max_tokens": max_tokens,
+                    "reasoning": {"effort": "low"},
                 }
             ).encode("utf-8")
             req = urllib.request.Request(
