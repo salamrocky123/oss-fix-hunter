@@ -280,11 +280,20 @@ def _attempt_repro_test(
 def attempt_fix(
     issue: IssueCandidate,
     or_client: OpenRouterClient,
-    test_timeout: int = 180,
+    test_timeout: int = 90,
     max_repair_attempts: int = 2,
+    max_repo_files: int = 2000,
 ) -> VerifiedFix | None:
     """Clone issue.repo in cloud sandbox, investigate, reproduce (TDD), fix, and verify tests."""
     with RepoSandbox(issue.repo, timeout=test_timeout) as sb:
+        all_files = sb.list_files(limit=max_repo_files + 1)
+        if len(all_files) > max_repo_files:
+            print(
+                f"[fixer] {issue.repo}#{issue.number}: skipped huge monorepo (>{max_repo_files} files).",
+                flush=True,
+            )
+            return None
+
         baseline = sb.setup_and_baseline_test()
         if baseline is None:
             print(f"[fixer] {issue.repo}#{issue.number}: no supported test runner detected.", flush=True)
@@ -298,7 +307,7 @@ def attempt_fix(
         print(f"[fixer] {issue.repo}#{issue.number}: baseline PASS ({' '.join(sb.test_cmd)}).", flush=True)
 
         assert sb.repo_dir is not None
-        all_files = sb.list_files()
+        all_files = all_files[:300]
 
         # Stage 1: Investigate & locate exact files.
         context_files, hypothesis = _investigate_issue(sb, all_files, issue, or_client)
