@@ -85,27 +85,36 @@ def compute_impact_score(stars: int, recent_merged_prs: int, track: str, reactio
 
 
 def build_track_queries(tracks: tuple[str, ...], languages: tuple[str, ...]) -> list[tuple[str, str]]:
-    """Return list of (track_name, github_search_query) pairs across tracks and languages."""
-    langs = languages or ("Python", "JavaScript", "TypeScript", "Go", "Rust")
-    queries: list[tuple[str, str]] = []
+    """Return round-robin interleaved (track_name, github_search_query) pairs across tracks and languages."""
+    langs = languages or ("Python", "JavaScript", "TypeScript", "Go")
+    per_track: list[list[tuple[str, str]]] = []
 
     for track in tracks:
+        bucket: list[tuple[str, str]] = []
         for lang in langs:
             l_tok = f"language:{lang.lower()}"
             base = f"is:issue is:open no:assignee -linked:pr {l_tok}"
-            if track == "security_perf":
-                queries.append((track, f'{base} label:security'))
-                queries.append((track, f'{base} label:performance'))
+            if track == "good_first_bug":
+                bucket.append((track, f'{base} label:bug label:"good first issue"'))
+                bucket.append((track, f'{base} label:bug label:"help wanted"'))
             elif track == "heavy_bug":
-                queries.append((track, f'{base} label:bug label:confirmed'))
-                queries.append((track, f'{base} label:bug label:regression'))
-                queries.append((track, f'{base} label:bug'))
+                bucket.append((track, f'{base} label:bug label:confirmed'))
+                bucket.append((track, f'{base} label:bug label:regression'))
+                bucket.append((track, f'{base} label:bug'))
+            elif track == "security_perf":
+                bucket.append((track, f'{base} label:security'))
+                bucket.append((track, f'{base} label:performance'))
             elif track == "feature":
-                queries.append((track, f'{base} label:enhancement label:"help wanted"'))
-            elif track == "good_first_bug":
-                queries.append((track, f'{base} label:bug label:"good first issue"'))
-                queries.append((track, f'{base} label:bug label:"help wanted"'))
+                bucket.append((track, f'{base} label:enhancement label:"help wanted"'))
+        if bucket:
+            per_track.append(bucket)
 
+    queries: list[tuple[str, str]] = []
+    max_len = max((len(b) for b in per_track), default=0)
+    for idx in range(max_len):
+        for bucket in per_track:
+            if idx < len(bucket):
+                queries.append(bucket[idx])
     return queries
 
 
