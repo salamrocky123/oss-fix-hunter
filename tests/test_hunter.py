@@ -58,6 +58,9 @@ def test_analyze_policy_text_detects_ban_and_disclosure() -> None:
     banned = analyze_policy_text("Please note: No AI-generated PRs are accepted here.")
     assert banned.allows_ai_assisted is False
 
+    relay = analyze_policy_text("Work goes through a shared pool of contributors via contributor relay (hivecommons).")
+    assert relay.allows_ai_assisted is False
+
     disclose = analyze_policy_text("You may use tools, but please disclose AI assistance in your PR.")
     assert disclose.allows_ai_assisted is True
     assert disclose.requires_ai_disclosure is True

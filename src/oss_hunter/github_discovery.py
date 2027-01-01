@@ -24,6 +24,12 @@ AI_BAN_PATTERNS = (
     re.compile(r"\bstrictly\s+no\s+ai\b", re.I),
 )
 
+RELAY_GATE_PATTERNS = (
+    re.compile(r"\bhivecommons\b", re.I),
+    re.compile(r"\bcontributor\s+relay\b", re.I),
+    re.compile(r"\bshared\s+pool\s+of\s+contributors\b", re.I),
+)
+
 AI_DISCLOSURE_PATTERNS = (
     re.compile(r"\bdisclose\b.{0,40}\b(ai|llm|copilot|chatgpt|claude)\b", re.I),
     re.compile(r"\b(ai|llm)\b.{0,40}\b(disclos|mention|declar|state)\b", re.I),
@@ -121,6 +127,16 @@ def analyze_policy_text(text: str) -> PolicyCheck:
                 requires_ai_disclosure=True,
                 contributing_excerpt=text[:1500],
                 reason=f"Repository policy forbids AI-assisted PRs (matched: '{m.group(0)}').",
+            )
+
+    for pat in RELAY_GATE_PATTERNS:
+        m = pat.search(text)
+        if m:
+            return PolicyCheck(
+                allows_ai_assisted=False,
+                requires_ai_disclosure=False,
+                contributing_excerpt=text[:1500],
+                reason=f"Repository requires external contributor relay (matched: '{m.group(0)}').",
             )
 
     requires_disclosure = any(pat.search(text) for pat in AI_DISCLOSURE_PATTERNS)
@@ -292,6 +308,14 @@ class GitHubClient:
                     break
                 url = str(item.get("html_url") or "")
                 if not url or url in seen_urls or url in tracked:
+                    continue
+                author = item.get("user") or {}
+                author_login = str(author.get("login") or "").lower()
+                if author.get("type") == "Bot" or author_login.endswith("[bot]"):
+                    continue
+                body_preview = str(item.get("body") or "")
+                if any(pat.search(body_preview) for pat in RELAY_GATE_PATTERNS):
+                    stats["policy_skip"] += 1
                     continue
                 seen_urls.add(url)
                 stats["scanned"] += 1

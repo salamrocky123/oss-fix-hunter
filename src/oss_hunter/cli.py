@@ -178,15 +178,28 @@ def cmd_submit(cfg: HunterConfig, tracker_issue_number: int) -> int:
         subprocess.run(["git", "remote", "add", "fork", fork_url], cwd=repo_dir, check=True)
         subprocess.run(["git", "push", "-u", "fork", branch_name, "--force"], cwd=repo_dir, check=True)
 
-    disclosure_line = (
-        "\n\n_Note: This fix was prepared with AI assistance and verified locally against the repository test suite._"
-        if requires_disclosure
-        else ""
-    )
-    pr_body = (
-        f"Fixes #{issue_number}\n\n"
-        f"This PR addresses #{issue_number} with a minimal fix and passing test verification.{disclosure_line}"
-    )
+    root_cause = str(meta.get("root_cause") or "").strip()
+    fix_summary = str(meta.get("fix_summary") or "").strip()
+    test_command = str(meta.get("test_command") or "").strip()
+    repro_verified = bool(meta.get("repro_verified", False))
+
+    sections = [f"Fixes #{issue_number}"]
+    if root_cause:
+        sections.append(f"### Root Cause\n{root_cause}")
+    if fix_summary:
+        sections.append(f"### Changes\n{fix_summary}")
+    if test_command:
+        tdd_note = " (reproduced failing test before fix, confirmed passing after fix)" if repro_verified else ""
+        sections.append(f"### Verification\n- Ran `{test_command}` — passed{tdd_note}.")
+    elif not root_cause and not fix_summary:
+        sections.append(f"This PR addresses #{issue_number} with a minimal fix and passing test verification.")
+
+    if requires_disclosure:
+        sections.append(
+            "_Note: This fix was prepared with AI assistance and verified against the repository test suite._"
+        )
+
+    pr_body = "\n\n".join(sections)
 
     pr = contrib_gh.request_json(
         f"/repos/{target_repo}/pulls",
@@ -201,10 +214,11 @@ def cmd_submit(cfg: HunterConfig, tracker_issue_number: int) -> int:
     pr_url = str(pr.get("html_url") or "")
     print(f"[submit] Opened PR: {pr_url}", flush=True)
 
+    # Wrap URL in backticks so GitHub does not add a noisy cross-reference backlink on the upstream PR.
     tracker_gh.request_json(
         f"/repos/{cfg.tracker_repo}/issues/{tracker_issue_number}/comments",
         method="POST",
-        payload={"body": f"Submitted upstream PR: {pr_url}"},
+        payload={"body": f"Submitted upstream PR: `{pr_url}`"},
     )
     tracker_gh.request_json(
         f"/repos/{cfg.tracker_repo}/issues/{tracker_issue_number}",
