@@ -115,6 +115,37 @@ def detect_test_command(repo_dir: Path) -> tuple[list[str], list[list[str]]]:
     return ([], [])
 
 
+def _replace_whitespace_tolerant(original: str, old_text: str, new_text: str) -> str | None:
+    """Fallback matcher: finds a unique contiguous line block matching stripped lines."""
+    old_lines = [ln.strip() for ln in old_text.splitlines()]
+    # Strip leading/trailing blank lines from needle for robustness.
+    while old_lines and not old_lines[0]:
+        old_lines.pop(0)
+    while old_lines and not old_lines[-1]:
+        old_lines.pop()
+    if not old_lines:
+        return None
+
+    orig_lines = original.splitlines(keepends=True)
+    stripped_orig = [ln.strip() for ln in orig_lines]
+    n = len(old_lines)
+    matches: list[int] = []
+    for i in range(len(orig_lines) - n + 1):
+        if stripped_orig[i : i + n] == old_lines:
+            matches.append(i)
+            if len(matches) > 1:
+                return None
+
+    if len(matches) != 1:
+        return None
+
+    start = matches[0]
+    replacement = new_text
+    if orig_lines[start + n - 1].endswith("\n") and not replacement.endswith("\n"):
+        replacement += "\n"
+    return "".join(orig_lines[:start]) + replacement + "".join(orig_lines[start + n :])
+
+
 def apply_edits(repo_dir: Path, edits: list[FileEdit]) -> list[str]:
     """Apply targeted file edits inside repo_dir. Returns list of modified relative paths."""
     root = repo_dir.resolve()
@@ -146,12 +177,16 @@ def apply_edits(repo_dir: Path, edits: list[FileEdit]) -> list[str]:
 
         original = target.read_text(encoding="utf-8", errors="replace")
         count = original.count(edit.old_text)
-        if count == 0:
-            raise SandboxError(f"Could not find old_text snippet in {rel}")
-        if count > 1:
+        if count == 1:
+            updated = original.replace(edit.old_text, edit.new_text, 1)
+        elif count == 0:
+            fallback = _replace_whitespace_tolerant(original, edit.old_text, edit.new_text)
+            if fallback is None:
+                raise SandboxError(f"Could not find old_text snippet in {rel}")
+            updated = fallback
+        else:
             raise SandboxError(f"old_text matched {count} times in {rel}; must be unique")
 
-        updated = original.replace(edit.old_text, edit.new_text, 1)
         target.write_text(updated, encoding="utf-8")
         changed.append(rel)
 
