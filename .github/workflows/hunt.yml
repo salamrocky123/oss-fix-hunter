@@ -2,18 +2,14 @@ name: Cloud OSS Fix Hunter
 
 on:
   schedule:
-    # Runs every 30 minutes on off-peak minutes (:17 and :47) to avoid GitHub Actions :00/:30 congestion
+    # Runs every 30 minutes on off-peak minutes (:17 and :47)
     - cron: "17,47 * * * *"
   workflow_dispatch:
     inputs:
       max_candidates:
-        description: "Max verified candidate fixes to produce in this run"
+        description: "Max verified candidate fixes per language runner"
         required: false
         default: "2"
-      languages:
-        description: "Comma-separated languages (e.g. Python,JavaScript,TypeScript,Go)"
-        required: false
-        default: "Python,JavaScript,TypeScript,Go"
       tracks:
         description: "Comma-separated tracks (security_perf,heavy_bug,feature,good_first_bug)"
         required: false
@@ -28,18 +24,9 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  hunt:
+  setup-labels:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
     steps:
-      - name: Checkout hunter repository
-        uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
       - name: Ensure hunter labels exist
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -51,15 +38,33 @@ jobs:
           gh label create "track:feature" --color "5319E7" --description "Requested help-wanted feature" --force
           gh label create "track:good-first-bug" --color "0075CA" --description "Good first bug issue" --force
 
-      - name: Run Cloud OSS Fix Hunter v2
+  hunt:
+    needs: setup-labels
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [Python, JavaScript, TypeScript, Go]
+    steps:
+      - name: Checkout hunter repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run Cloud OSS Fix Hunter v2 (${{ matrix.language }})
         env:
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           HUNTER_TRACKER_REPO: ${{ github.repository }}
           HUNTER_MAX_CANDIDATES: ${{ github.event.inputs.max_candidates || '2' }}
-          HUNTER_LANGUAGES: ${{ github.event.inputs.languages || 'Python,JavaScript,TypeScript,Go' }}
+          HUNTER_LANGUAGES: ${{ matrix.language }}
           HUNTER_TRACKS: ${{ github.event.inputs.tracks || 'security_perf,heavy_bug,feature,good_first_bug' }}
           HUNTER_MAX_PER_REPO: "1"
+          HUNTER_MAX_RUN_SECONDS: "1500"
           PYTHONPATH: src
           PYTHONUNBUFFERED: "1"
         run: |
