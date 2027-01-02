@@ -148,6 +148,26 @@ def cmd_submit(cfg: HunterConfig, tracker_issue_number: int) -> int:
     pr_title = str(meta.get("pr_title") or f"fix: resolve #{issue_number}")
     requires_disclosure = bool(meta.get("requires_ai_disclosure", False))
 
+    # Skip if upstream issue was already closed before approval.
+    try:
+        upstream_issue = contrib_gh.request_json(f"/repos/{target_repo}/issues/{issue_number}")
+        if str(upstream_issue.get("state") or "").lower() == "closed":
+            msg = f"Skipped PR submission: upstream issue `{target_repo}#{issue_number}` is already closed."
+            print(f"[submit] {msg}", flush=True)
+            tracker_gh.request_json(
+                f"/repos/{cfg.tracker_repo}/issues/{tracker_issue_number}/comments",
+                method="POST",
+                payload={"body": msg},
+            )
+            tracker_gh.request_json(
+                f"/repos/{cfg.tracker_repo}/issues/{tracker_issue_number}",
+                method="PATCH",
+                payload={"state": "closed"},
+            )
+            return 0
+    except Exception:
+        pass
+
     my_login = str(me["login"])
     my_email = str(me.get("email") or f"{my_login}@users.noreply.github.com")
 
@@ -163,15 +183,44 @@ def cmd_submit(cfg: HunterConfig, tracker_issue_number: int) -> int:
         fork_url = f"https://x-access-token:{contrib_token}@github.com/{fork_full_name}.git"
         upstream_url = f"https://github.com/{target_repo}.git"
 
-        subprocess.run(["git", "clone", "--depth=1", upstream_url, str(repo_dir)], check=True)
+        subprocess.run(["git", "clone", "--depth=30", upstream_url, str(repo_dir)], check=True)
         subprocess.run(["git", "config", "user.name", my_login], cwd=repo_dir, check=True)
         subprocess.run(["git", "config", "user.email", my_email], cwd=repo_dir, check=True)
         subprocess.run(["git", "checkout", "-b", branch_name], cwd=repo_dir, check=True)
 
         patch_file = Path(tmp) / "fix.patch"
         patch_file.write_text(diff_text, encoding="utf-8")
-        subprocess.run(["git", "apply", "--check", str(patch_file)], cwd=repo_dir, check=True)
-        subprocess.run(["git", "apply", str(patch_file)], cwd=repo_dir, check=True)
+
+        applied = False
+        last_err = ""
+        for apply_args in (
+            ["git", "apply", str(patch_file)],
+            ["git", "apply", "--3way", str(patch_file)],
+            ["git", "apply", "-C1", "--ignore-whitespace", str(patch_file)],
+        ):
+            res = subprocess.run(apply_args, cwd=repo_dir, capture_output=True, text=True, check=False)
+            if res.returncode == 0:
+                applied = True
+                break
+            last_err = (res.stderr or res.stdout or "").strip()
+            subprocess.run(["git", "reset", "--hard", "HEAD"], cwd=repo_dir, check=False)
+            subprocess.run(["git", "clean", "-fd"], cwd=repo_dir, check=False)
+
+        if not applied:
+            msg = (
+                f"Could not apply patch cleanly onto latest `{target_repo}` `{default_branch}` "
+                f"(upstream changed since this candidate was generated):\n```text\n{last_err[:1000]}\n```"
+            )
+            print(f"[submit] ERROR: {msg}", flush=True)
+            try:
+                tracker_gh.request_json(
+                    f"/repos/{cfg.tracker_repo}/issues/{tracker_issue_number}/comments",
+                    method="POST",
+                    payload={"body": msg},
+                )
+            except Exception:
+                pass
+            return 1
 
         subprocess.run(["git", "add", "-A"], cwd=repo_dir, check=True)
         subprocess.run(["git", "commit", "-m", pr_title], cwd=repo_dir, check=True)
